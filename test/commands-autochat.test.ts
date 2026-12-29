@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import {
   AdminCommands,
@@ -42,6 +42,9 @@ function makeModesStore(overrides: Partial<ModesStore> = {}): ModesStore & {
     getChatAccess: (j: string) => store.chats.get(j),
     setChatAccess: (j: string, a: "chat" | "full") => {
       store.chats.set(j, a);
+    },
+    removeChatAccess: (j: string) => {
+      store.chats.delete(j);
     },
     listAuthorizedChats: () =>
       [...store.chats.entries()].map(([chatJid, access]) => ({
