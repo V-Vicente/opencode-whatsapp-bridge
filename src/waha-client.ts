@@ -470,13 +470,26 @@ export class WahaClient {
    * casa e o anti-eco descarta a conversa do dono.
    */
   async getSessionMe(): Promise<{ id?: string; lid?: string }> {
-    const me = (await this.requestJson(
-      `/api/${encodeURIComponent(this.config.wahaSession)}/me`,
-    )) as { id?: unknown; lid?: unknown };
-    return {
-      ...(typeof me.id === "string" ? { id: me.id } : {}),
-      ...(typeof me.lid === "string" ? { lid: me.lid } : {}),
-    };
+    const extract = (me: { id?: unknown; lid?: unknown }) => ({
+      ...(typeof me?.id === "string" ? { id: me.id } : {}),
+      ...(typeof me?.lid === "string" ? { lid: me.lid } : {}),
+    });
+    try {
+      const me = (await this.requestJson(
+        `/api/${encodeURIComponent(this.config.wahaSession)}/me`,
+      )) as { id?: unknown; lid?: unknown };
+      return extract(me);
+    } catch (err) {
+      // 404 = build da WAHA sem a rota dedicada (produção, E2E G2): cai para
+      // GET /api/sessions/{session}, que retorna SessionInfo COM `me`
+      // {id (@c.us), lid} — mesma informação, fonte confirmada ao vivo.
+      // Outros erros (401, rede) PROPAGAM — não mascara falha real.
+      if (!(err instanceof WahaError) || err.status !== 404) throw err;
+      const info = (await this.requestJson(
+        `/api/sessions/${encodeURIComponent(this.config.wahaSession)}`,
+      )) as { me?: { id?: unknown; lid?: unknown } };
+      return extract(info?.me ?? {});
+    }
   }
 
   /** GET /api/sessions/{session} → status (WORKING|SCAN_QR_CODE|FAILED|...). */
