@@ -19,7 +19,7 @@ import pino from "pino";
 import { AdminCommands } from "./commands.js";
 import { startBridge, type OpenCodeClient, type PermissionAction, type PermissionHandler, type PromptPart } from "./bridge.js";
 import { MediaService } from "./media.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, withResponseMarker } from "./config.js";
 import { SentIds } from "./sent-ids.js";
 import { BridgeStore } from "./store.js";
 import { HistoryPusher, MessageLogger } from "./message-log.js";
@@ -683,6 +683,9 @@ export async function main(opts: {
   const reloadHook: { fn?: (chatJid: string) => Promise<string> } = {};
   const commands = new AdminCommands({
     store,
+    // Store dos modos do auto-chat (/chat *, /mode *, /admin *): o próprio
+    // BridgeStore implementa ModesStore (feat/auto-chat-modes).
+    modes: store,
     waha: { listChats: () => client.listChats() },
     config,
     reloadSession: (chatJid) => {
@@ -704,17 +707,20 @@ export async function main(opts: {
       );
       return;
     }
+    const marked = withResponseMarker(text);
     void adapter
-      .sendMessage(chatJid, text)
+      .sendMessage(chatJid, marked)
       .then((result) => {
         // Mesma disciplina do sendTo do bridge: ids retornados → sentIds
-        // (anti-eco por id). Texto PURO, sem prefixo (decisão do gestor).
+        // (anti-eco por id) + fallback por texto + prefixo anti-eco.
+        sentIds.recordText(marked);
+        if (marked !== text) sentIds.recordText(text);
         if (result && typeof result === "object") {
           for (const id of result.ids ?? (result.id !== undefined ? [result.id] : [])) {
             sentIds.record(id);
           }
         }
-        logger.info({ sessionID, chatJid, bytes: text.length }, "retorno idle enviado ao chat");
+        logger.info({ sessionID, chatJid, bytes: marked.length }, "retorno idle enviado ao chat");
       })
       .catch((err) => {
         logger.warn({ err, sessionID, chatJid }, "falha ao enviar retorno idle ao chat");

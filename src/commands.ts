@@ -9,11 +9,36 @@
 // domínio); número puro de owner/chat vira `<num>@s.whatsapp.net`.
 import type { BridgeStore } from "./store.js";
 import type { Config } from "./config.js";
+// Tipos compartilhados: types.ts é a FONTE (contrato contracts-auto-chat.md —
+// divergência dos tipos locais do Dev B consolidada na integração).
+import type { BotMode, ChatAccess } from "./types.js";
 
 export type CommandContext = {
   chatJid: string;
   senderJid: string;
   isOwner: boolean;
+  /** true quando chatJid === self-chat (BOT_JID). Ausente/false = fora do auto-chat. */
+  isAutoChat?: boolean;
+};
+
+/**
+ * Tipo LOCAL de injeção: só os métodos de store que os comandos do auto-chat
+ * usam (a BridgeStore completa do Dev A ainda não existe nesta branch; em
+ * integração o store real satisfaz esta interface). NÃO redefinimos types.ts.
+ */
+export type ModesStore = {
+  getMode(): BotMode;
+  setMode(mode: BotMode): void;
+  getChatAccess(chatJid: string): ChatAccess | undefined;
+  setChatAccess(chatJid: string, access: ChatAccess): void;
+  /** Negar conversa: precisa remover (setChatAccess é só upsert). */
+  removeChatAccess(chatJid: string): void;
+  listAuthorizedChats(): Array<{ chatJid: string; kind: string; name?: string; access: ChatAccess }>;
+  listAdmins(): string[];
+  addAdmin(jid: string): void;
+  removeAdmin(jid: string): void;
+  logConfigChange(actorJid: string, action: string, detail: string): void;
+  listConfigAudit(limit?: number): Array<{ ts: number; actorJid: string; action: string; detail: string }>;
 };
 
 export type CommandResult = { handled: boolean; reply?: string };
@@ -33,9 +58,26 @@ export type AdminCommandsDeps = {
    * de quebrar.
    */
   reloadSession?: (chatJid: string) => Promise<string>;
+  /**
+   * Store dos modos do auto-chat (injetado; testes usam fake). Default: o
+   * BridgeStore em `store` (que, pós-integração do Dev A, implementa ModesStore).
+   */
+  modes?: ModesStore;
 };
 
 const DENIED_REPLY = "Apenas o dono pode usar comandos.";
+const CONFIG_DENIED_REPLY = "Apenas o dono no auto-chat ou um admin pode configurar conversas.";
+const OWNER_OUTSIDE_AUTOCHAT_REPLY =
+  "Configuração só no auto-chat (converse com você mesmo) ou seja admin.";
+const ADMIN_DENIED_REPLY = "Apenas o dono no auto-chat gerencia admins.";
+const ACCESS_LABEL: Record<ChatAccess, string> = {
+  chat: "conversar",
+  full: "conversar + executar",
+};
+const MODE_LABEL: Record<BotMode, string> = {
+  restricted: "restrito",
+  autonomous: "autônomo",
+};
 
 /**
  * Normaliza JID informado pelo dono: com "@" volta como veio (inclui @lid e
@@ -56,6 +98,20 @@ function userPart(jid: string): string {
   return jid.split("@")[0] ?? jid;
 }
 
+/**
+ * Remove sufixo de device ("5511:33@s.whatsapp.net" → "5511@s.whatsapp.net"),
+ * como o store (BridgeStore.addAdmin) faz ao gravar admins — a comparação da
+ * guarda PRECISA casar as duas formas (admins casados por user-part, D5).
+ */
+function stripDeviceSuffix(jid: string): string {
+  return jid.replace(/:\d+(?=@)/, "");
+}
+
+/** userPart sem sufixo de device — comparação canônica da guarda de admins. */
+function adminKey(jid: string): string {
+  return userPart(stripDeviceSuffix(jid));
+}
+
 const HELP = [
   "Comandos do dono:",
   "/owners — lista donos",
@@ -71,19 +127,59 @@ const HELP = [
   "/permissions — regras SEMPRE",
   "/revoke [padrão]",
   "/reload — recarrega a sessão do chat (contexto novo)",
+  "/chat status — modo do bot + conversas autorizadas",
+  "/chat allow <número|nome> [conversar|completo]",
+  "/chat deny <número|nome>",
+  "/mode [autonomo|restrito] — modo global do bot",
+  "/admin allow|deny <número> — admins (só dono no auto-chat)",
   "/help",
 ].join("\n");
 
 export class AdminCommands {
-  constructor(private readonly deps: AdminCommandsDeps) {}
+  private readonly modesStore: ModesStore;
+
+  constructor(private readonly deps: AdminCommandsDeps) {
+    // Fallback: BridgeStore real (pós Dev A) satisfaz ModesStore por estrutura.
+    this.modesStore = deps.modes ?? (deps.store as unknown as ModesStore);
+  }
 
   async handleCommand(text: string, ctx: CommandContext): Promise<CommandResult> {
     const trimmed = text.trim();
     if (!trimmed.startsWith("/")) return { handled: false };
+
+    const [cmd, ...args] = trimmed.slice(1).split(/\s+/);
+
+    // ---- /admin: EXIGE dono no auto-chat (antes de qualquer outra guarda) ----
+    if (cmd === "admin") {
+      if (!(ctx.isOwner && ctx.isAutoChat)) {
+        return { handled: true, reply: ADMIN_DENIED_REPLY };
+      }
+      return { handled: true, reply: this.handleAdmin(args, ctx.senderJid) };
+    }
+
+    // ---- Guarda NOVA de configuração (/chat *, /mode *): aceita dono no
+    // auto-chat OU admin (casado por user-part); dono fora do auto-chat recebe
+    // aviso educativo; demais são bloqueados SEM executar nada. ----
+    if (cmd === "chat" || cmd === "mode") {
+      const senderUser = adminKey(ctx.senderJid);
+      const isAdmin = this.modesStore.listAdmins().some((a) => adminKey(a) === senderUser);
+      if (!isAdmin) {
+        if (ctx.isOwner && ctx.isAutoChat) {
+          // ok: dono no console
+        } else if (ctx.isOwner) {
+          return { handled: true, reply: OWNER_OUTSIDE_AUTOCHAT_REPLY };
+        } else {
+          return { handled: true, reply: CONFIG_DENIED_REPLY };
+        }
+      }
+      return cmd === "chat"
+        ? { handled: true, reply: this.handleChat(args, ctx.senderJid) }
+        : { handled: true, reply: this.handleMode(args, ctx.senderJid) };
+    }
+
     // Guarda de segurança ANTES de qualquer execução: não-dono não toca no estado.
     if (!ctx.isOwner) return { handled: true, reply: DENIED_REPLY };
 
-    const [cmd, ...args] = trimmed.slice(1).split(/\s+/);
     switch (cmd) {
       case "help":
         return { handled: true, reply: HELP };
@@ -122,6 +218,96 @@ export class AdminCommands {
       default:
         return { handled: true, reply: "Comando desconhecido. Use /help." };
     }
+  }
+
+  // ---- auto-chat: /chat ----
+
+  /** Resolve <número|nome> → chatJid: normaliza número/JID; senão procura por nome. */
+  private resolveChatTarget(query: string): string | null {
+    const q = query.trim();
+    if (!q) return null;
+    return normalizeJidInput(q) ?? this.findChat(q)?.chatJid ?? null;
+  }
+
+  private handleChat(args: string[], actor: string): string {
+    const sub = args[0] ?? "";
+    if (sub === "status" || sub === "list") {
+      const mode = MODE_LABEL[this.modesStore.getMode()];
+      const chats = this.modesStore.listAuthorizedChats();
+      if (sub === "list") {
+        if (!chats.length) return "Nenhuma conversa autorizada.";
+        return `Conversas autorizadas:\n${chats
+          .map((c) => `- ${c.chatJid}${c.name ? ` (${c.name})` : ""} — ${ACCESS_LABEL[c.access]}`)
+          .join("\n")}`;
+      }
+      const lines = [`Modo: ${mode}`];
+      lines.push(
+        chats.length
+          ? `Conversas autorizadas:\n${chats
+              .map((c) => `- ${c.chatJid}${c.name ? ` (${c.name})` : ""} — ${ACCESS_LABEL[c.access]}`)
+              .join("\n")}`
+          : "Nenhuma conversa autorizada.",
+      );
+      return lines.join("\n");
+    }
+    if (sub === "allow") {
+      const target = args[1] ?? "";
+      const levelRaw = (args[2] ?? "conversar").toLowerCase();
+      const access: ChatAccess | null =
+        levelRaw === "conversar" ? "chat" : levelRaw === "completo" ? "full" : null;
+      const jid = this.resolveChatTarget(target);
+      if (!jid || !access) return "Uso: /chat allow <número|nome> [conversar|completo]";
+      this.modesStore.setChatAccess(jid, access);
+      this.modesStore.logConfigChange(actor, "chat.allow", `${jid} access=${access}`);
+      return `Conversa autorizada: ${jid} (${ACCESS_LABEL[access]})`;
+    }
+    if (sub === "deny") {
+      const jid = this.resolveChatTarget(args[1] ?? "");
+      if (!jid) return "Uso: /chat deny <número|nome>";
+      const current = this.modesStore.getChatAccess(jid);
+      if (current === undefined) return "Chat não encontrado.";
+      this.modesStore.removeChatAccess(jid);
+      this.modesStore.logConfigChange(actor, "chat.deny", jid);
+      return `Conversa removida: ${jid}`;
+    }
+    return "Uso: /chat status | /chat allow <número|nome> [conversar|completo] | /chat deny <número|nome>";
+  }
+
+  // ---- auto-chat: /mode ----
+
+  private handleMode(args: string[], actor: string): string {
+    const raw = (args[0] ?? "").toLowerCase();
+    if (!raw) return `Modo atual: ${MODE_LABEL[this.modesStore.getMode()]}`;
+    const mode: BotMode | null = raw === "autonomo" ? "autonomous" : raw === "restrito" ? "restricted" : null;
+    if (!mode) return "Uso: /mode [autonomo|restrito]";
+    this.modesStore.setMode(mode);
+    this.modesStore.logConfigChange(actor, "mode.change", mode);
+    return `Modo alterado: ${MODE_LABEL[mode]}`;
+  }
+
+  // ---- auto-chat: /admin (só dono no auto-chat, garantido no dispatch) ----
+
+  private handleAdmin(args: string[], actor: string): string {
+    const sub = args[0] ?? "";
+    if (sub === "list") {
+      const admins = this.modesStore.listAdmins();
+      return admins.length ? `Admins:\n${admins.join("\n")}` : "Nenhum admin registrado.";
+    }
+    if (sub === "allow" || sub === "deny") {
+      const jid = normalizeJidInput(args[1] ?? "");
+      if (!jid) return `Uso: /admin ${sub} <número>`;
+      if (sub === "allow") {
+        this.modesStore.addAdmin(jid);
+        this.modesStore.logConfigChange(actor, "admin.allow", jid);
+        return `Admin adicionado: ${jid}`;
+      }
+      const admins = this.modesStore.listAdmins();
+      if (!admins.some((a) => adminKey(a) === adminKey(jid))) return "Esse admin não existe.";
+      this.modesStore.removeAdmin(admins.find((a) => adminKey(a) === adminKey(jid)) ?? jid);
+      this.modesStore.logConfigChange(actor, "admin.deny", jid);
+      return `Admin removido: ${jid}`;
+    }
+    return "Uso: /admin allow <número> | /admin deny <número> | /admin list";
   }
 
   // ---- reload ----

@@ -5,7 +5,16 @@ import path from "node:path";
 
 import Database from "better-sqlite3";
 
-import type { AlwaysRule } from "./types.js";
+import { normalizeUserPart } from "./config.js";
+
+/**
+ * Remove o sufixo de device do JID ("5511:33@s.whatsapp.net" → "5511@..."),
+ * como faz o próprio WAHA (normalizeJid em core/utils/jids).
+ */
+function stripDeviceSuffix(jid: string): string {
+  return jid.replace(/:\d+(?=@)/, "");
+}
+import type { AlwaysRule, BotMode, ChatAccess } from "./types.js";
 
 export type ChatKind = "chat" | "group";
 
@@ -61,6 +70,9 @@ export class BridgeStore {
       CREATE TABLE IF NOT EXISTS owners (
         jid TEXT PRIMARY KEY
       );
+      CREATE TABLE IF NOT EXISTS admins (
+        jid TEXT PRIMARY KEY
+      );
       CREATE TABLE IF NOT EXISTS chats (
         chat_jid TEXT PRIMARY KEY,
         kind TEXT NOT NULL,
@@ -77,7 +89,19 @@ export class BridgeStore {
         media_metadata TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages (timestamp);
+      CREATE TABLE IF NOT EXISTS bot_config (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS config_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        actor_jid TEXT NOT NULL,
+        action TEXT NOT NULL,
+        detail TEXT NOT NULL
+      );
     `);
+    this.migrateChatsAccess();
     // Seed (ciclo 2): banco novo (owners vazia) herda OWNER_JIDS da env.
     // Backward compat: option opcional; banco existente nunca é re-semeado.
     const seed = opts.seedOwners ?? [];
@@ -132,10 +156,17 @@ export class BridgeStore {
     this.upsertChat(chatJid, "group", name);
   }
 
+  /**
+   * access default 'full' (decisão da integração): /add-chat e /add-group são
+   * os comandos LEGADOS do ciclo 2 — comportamento atual = dono conversa
+   * livre + PERMISSION_MODE (fluxo 'full'). Nível 'chat' (deny fixo nas
+   * permissões) fica para autorizações NOVAS via /chat allow. Em conflito,
+   * access existente é PRESERVADO (upsert só de kind/name).
+   */
   private upsertChat(chatJid: string, kind: ChatKind, name: string | undefined): void {
     this.db
       .prepare(
-        `INSERT INTO chats (chat_jid, kind, name) VALUES (?, ?, ?)
+        `INSERT INTO chats (chat_jid, kind, name, access) VALUES (?, ?, ?, 'full')
          ON CONFLICT(chat_jid) DO UPDATE SET kind = excluded.kind, name = excluded.name`,
       )
       .run(chatJid, kind, name ?? null);
@@ -160,6 +191,139 @@ export class BridgeStore {
       .prepare("SELECT tool, pattern FROM always_rules ORDER BY rowid DESC LIMIT ?")
       .all(limit) as Array<{ tool: string; pattern: string }>;
     return rows.map((r) => ({ tool: r.tool, pattern: r.pattern }));
+  }
+
+  /**
+   * Migração compatível (auto-chat-modes): coluna `access` em chats.
+   * Idempotente — checa PRAGMA table_info antes do ALTER (DB legado e DB já
+   * migrado seguem funcionando; chats registrados preservam dados, access
+   * default 'chat').
+   */
+  private migrateChatsAccess(): void {
+    const cols = this.db.prepare("PRAGMA table_info(chats)").all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "access")) {
+      this.db.exec("ALTER TABLE chats ADD COLUMN access TEXT NOT NULL DEFAULT 'chat'");
+      // Chats LEGADOS (registrados antes do auto-chat) mantêm o comportamento
+      // atual: dono conversa livre + permissões governadas por PERMISSION_MODE
+      // = fluxo 'full'. access 'chat' (deny fixo nas permissões) fica só para
+      // autorizações NOVAS via /chat allow ... conversar. Roda UMA vez, na
+      // própria migração — toda linha pré-existente é legada por definição.
+      this.db.exec("UPDATE chats SET access = 'full'");
+    }
+  }
+
+  // ---- modo global e acesso por chat (feat/auto-chat-modes) ----
+
+  getMode(): BotMode {
+    const row = this.db.prepare("SELECT value FROM bot_config WHERE key = 'mode'").get() as
+      | { value: string }
+      | undefined;
+    return row?.value === "autonomous" ? "autonomous" : "restricted";
+  }
+
+  setMode(mode: BotMode): void {
+    this.db
+      .prepare(
+        "INSERT INTO bot_config (key, value) VALUES ('mode', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(mode);
+  }
+
+  /** undefined = chat não registrado. */
+  getChatAccess(chatJid: string): ChatAccess | undefined {
+    const row = this.db.prepare("SELECT access FROM chats WHERE chat_jid = ?").get(chatJid) as
+      | { access: string }
+      | undefined;
+    if (row === undefined) return undefined;
+    return row.access === "full" ? "full" : "chat";
+  }
+
+  /**
+   * Upsert do access (contrato contracts-auto-chat.md): /chat allow precisa
+   * autorizar chat AINDA NÃO registrado (auto-chat de número novo) — cria a
+   * linha com kind 'chat' quando inexistente; em chat registrado altera
+   * SOMENTE o access (kind/name preservados).
+   */
+  setChatAccess(chatJid: string, access: ChatAccess): void {
+    this.db
+      .prepare(
+        `INSERT INTO chats (chat_jid, kind, name, access) VALUES (?, 'chat', NULL, ?)
+         ON CONFLICT(chat_jid) DO UPDATE SET access = excluded.access`,
+      )
+      .run(chatJid, access);
+  }
+
+  /**
+   * Nega conversa: /chat deny (commands) — DELETE da linha do chat. deny =
+   * chat volta a não existir na config → getChatAccess undefined → router
+   * ignora (mesmo efeito do /remove-chat; coerente com o contrato).
+   * true se removeu (0 = chat não estava registrado).
+   */
+  removeChatAccess(chatJid: string): boolean {
+    return this.db.prepare("DELETE FROM chats WHERE chat_jid = ?").run(chatJid).changes > 0;
+  }
+
+  listAuthorizedChats(): Array<{
+    chatJid: string;
+    kind: string;
+    name?: string;
+    access: ChatAccess;
+  }> {
+    const rows = this.db
+      .prepare("SELECT chat_jid, kind, name, access FROM chats ORDER BY rowid")
+      .all() as Array<{ chat_jid: string; kind: string; name: string | null; access: string }>;
+    return rows.map((r) => ({
+      chatJid: r.chat_jid,
+      kind: r.kind,
+      ...(r.name !== null ? { name: r.name } : {}),
+      access: r.access === "full" ? "full" : "chat",
+    }));
+  }
+
+  // ---- admins (D5) ----
+
+  listAdmins(): string[] {
+    const rows = this.db.prepare("SELECT jid FROM admins ORDER BY rowid").all() as Array<{
+      jid: string;
+    }>;
+    return rows.map((r) => r.jid);
+  }
+
+  /** Idempotente; jid normalizado para a user part (LID/JID, como owners). */
+  addAdmin(jid: string): void {
+    this.db
+      .prepare("INSERT OR IGNORE INTO admins (jid) VALUES (?)")
+      .run(normalizeUserPart(stripDeviceSuffix(jid)));
+  }
+
+  removeAdmin(jid: string): void {
+    this.db.prepare("DELETE FROM admins WHERE jid = ?").run(normalizeUserPart(stripDeviceSuffix(jid)));
+  }
+
+  // ---- auditoria de configuração ----
+
+  logConfigChange(actorJid: string, action: string, detail: string): void {
+    this.db
+      .prepare("INSERT INTO config_audit (ts, actor_jid, action, detail) VALUES (?, ?, ?, ?)")
+      .run(Date.now(), normalizeUserPart(stripDeviceSuffix(actorJid)), action, detail);
+  }
+
+  /** Mais novo primeiro. */
+  listConfigAudit(limit: number = 50): Array<{
+    ts: number;
+    actorJid: string;
+    action: string;
+    detail: string;
+  }> {
+    const rows = this.db
+      .prepare("SELECT ts, actor_jid, action, detail FROM config_audit ORDER BY id DESC LIMIT ?")
+      .all(limit) as Array<{ ts: number; actor_jid: string; action: string; detail: string }>;
+    return rows.map((r) => ({
+      ts: r.ts,
+      actorJid: r.actor_jid,
+      action: r.action,
+      detail: r.detail,
+    }));
   }
 
   close(): void {

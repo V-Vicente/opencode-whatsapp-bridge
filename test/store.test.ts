@@ -4,6 +4,8 @@ import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import Database from "better-sqlite3";
+
 import { BridgeStore, globMatches, MAX_MESSAGE_LOG_TEXT } from "../src/store.js";
 
 describe("globMatches", () => {
@@ -259,5 +261,172 @@ describe("BridgeStore.logMessage / listMessages", () => {
     expect(b.listMessages()[0]!.text).toBe("persistido");
     b.close();
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// ---- feat/auto-chat-modes: modos, acesso por chat e auditoria ----
+
+describe("BridgeStore modos/acesso/auditoria (auto-chat-modes)", () => {
+  let dir: string;
+  let store: BridgeStore;
+
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(tmpdir(), "wa-bridge-modes-"));
+    store = new BridgeStore(path.join(dir, "bridge.sqlite3"));
+  });
+
+  afterEach(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("migração em DB legado (chats sem coluna access) preserva chats registrados e dados", () => {
+    store.close();
+    // Cria DB com schema ANTIGO (sem access, sem bot_config/config_audit)
+    // em arquivo NOVO (o do beforeEach já tem o schema atual).
+    const legacyPath = path.join(dir, "legacy.sqlite3");
+    const legacy = new Database(legacyPath);
+    legacy.exec(`
+      CREATE TABLE always_rules (tool TEXT NOT NULL, pattern TEXT NOT NULL, PRIMARY KEY (tool, pattern));
+      CREATE TABLE sessions (chat_jid TEXT PRIMARY KEY, session_id TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE owners (jid TEXT PRIMARY KEY);
+      CREATE TABLE chats (chat_jid TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT);
+      INSERT INTO chats (chat_jid, kind, name) VALUES ('5511999@s.whatsapp.net', 'chat', 'Amigo');
+      INSERT INTO chats (chat_jid, kind, name) VALUES ('grupo@g.us', 'group', 'Turma');
+      INSERT INTO owners (jid) VALUES ('5511888@s.whatsapp.net');
+      INSERT INTO always_rules (tool, pattern) VALUES ('bash', 'git *');
+    `);
+    legacy.close();
+
+    const migrated = new BridgeStore(legacyPath);
+    expect(migrated.listChats()).toEqual([
+      { chatJid: "5511999@s.whatsapp.net", kind: "chat", name: "Amigo" },
+      { chatJid: "grupo@g.us", kind: "group", name: "Turma" },
+    ]);
+    // Decisão da integração: chats LEGADOS migram com access 'full' — mantém
+    // o comportamento pré-auto-chat (dono conversa livre + PERMISSION_MODE).
+    expect(migrated.getChatAccess("5511999@s.whatsapp.net")).toBe("full");
+    expect(migrated.getChatAccess("grupo@g.us")).toBe("full");
+    expect(migrated.listOwners()).toEqual(["5511888@s.whatsapp.net"]);
+    expect(migrated.listAlwaysRules()).toEqual([{ tool: "bash", pattern: "git *" }]);
+    migrated.close();
+  });
+
+  it("migração é idempotente (reabrir DB já migrado não falha nem duplica)", () => {
+    const reopened = new BridgeStore(path.join(dir, "bridge.sqlite3"));
+    expect(reopened.getMode()).toBe("restricted");
+    reopened.close();
+  });
+
+  it("getMode default 'restricted' em banco novo; setMode persiste", () => {
+    expect(store.getMode()).toBe("restricted");
+    store.setMode("autonomous");
+    expect(store.getMode()).toBe("autonomous");
+    const reopened = new BridgeStore(path.join(dir, "bridge.sqlite3"));
+    expect(reopened.getMode()).toBe("autonomous");
+    reopened.close();
+  });
+
+  it("getChatAccess: undefined para chat não registrado; /add-chat legado registra com 'full'", () => {
+    expect(store.getChatAccess("5555@s.whatsapp.net")).toBeUndefined();
+    store.addChat("5555@s.whatsapp.net", "Alguém");
+    // Comando LEGADO (/add-chat, ciclo 2) preserva o comportamento atual:
+    // dono conversa livre + PERMISSION_MODE = fluxo 'full'.
+    expect(store.getChatAccess("5555@s.whatsapp.net")).toBe("full");
+    // setChatAccess (novo path, /chat allow) cria com o nível escolhido.
+    store.setChatAccess("6666@s.whatsapp.net", "chat");
+    expect(store.getChatAccess("6666@s.whatsapp.net")).toBe("chat");
+  });
+
+  it("setChatAccess: em chat registrado altera só o access, preserva kind/name", () => {
+    store.addChat("5555@s.whatsapp.net", "Alguém");
+    store.setChatAccess("5555@s.whatsapp.net", "full");
+    expect(store.getChatAccess("5555@s.whatsapp.net")).toBe("full");
+    expect(store.listChats()).toEqual([
+      { chatJid: "5555@s.whatsapp.net", kind: "chat", name: "Alguém" },
+    ]);
+  });
+
+  it("setChatAccess é UPSERT: /chat allow de número novo cria o chat (kind 'chat')", () => {
+    // Contrato contracts-auto-chat.md ("upsert; existe p/ chats registrados"):
+    // /chat allow <número-novo> precisa autorizar chat ainda não registrado.
+    store.setChatAccess("9999@s.whatsapp.net", "full");
+    expect(store.getChatAccess("9999@s.whatsapp.net")).toBe("full");
+    expect(store.listChats()).toEqual([
+      { chatJid: "9999@s.whatsapp.net", kind: "chat", name: undefined },
+    ]);
+    // idempotente: repetir não duplica
+    store.setChatAccess("9999@s.whatsapp.net", "chat");
+    expect(store.getChatAccess("9999@s.whatsapp.net")).toBe("chat");
+    expect(store.listChats()).toHaveLength(1);
+  });
+
+  it("removeChatAccess (deny): DELETE da linha — chat volta a não existir na config", () => {
+    store.addChat("5555@s.whatsapp.net", "Alguém");
+    store.setChatAccess("5555@s.whatsapp.net", "full");
+    expect(store.removeChatAccess("5555@s.whatsapp.net")).toBe(true);
+    expect(store.getChatAccess("5555@s.whatsapp.net")).toBeUndefined();
+    expect(store.listChats()).toHaveLength(0);
+    // inexistente: false, sem erro
+    expect(store.removeChatAccess("5555@s.whatsapp.net")).toBe(false);
+    // upsert-criado também é removível
+    store.setChatAccess("7777@s.whatsapp.net", "chat");
+    store.removeChatAccess("7777@s.whatsapp.net");
+    expect(store.getChatAccess("7777@s.whatsapp.net")).toBeUndefined();
+  });
+
+  it("listAuthorizedChats lista chats registrados com kind, name e access", () => {
+    store.addChat("5555@s.whatsapp.net", "Alguém"); // legado (/add-chat) → full
+    store.addGroup("grupo@g.us", "Turma");
+    store.setChatAccess("6666@s.whatsapp.net", "chat"); // novo (/chat allow) → chat
+    expect(store.listAuthorizedChats()).toEqual([
+      { chatJid: "5555@s.whatsapp.net", kind: "chat", name: "Alguém", access: "full" },
+      { chatJid: "grupo@g.us", kind: "group", name: "Turma", access: "full" },
+      { chatJid: "6666@s.whatsapp.net", kind: "chat", access: "chat" },
+    ]);
+  });
+
+  it("admins: add/remove idempotente, jids normalizados para user part", () => {
+    store.addAdmin("5511999@s.whatsapp.net");
+    store.addAdmin("5511999@s.whatsapp.net"); // duplicado
+    store.addAdmin("5511999:33@s.whatsapp.net"); // variante de device → mesmo user part
+    expect(store.listAdmins()).toEqual(["5511999"]);
+    store.addAdmin("777@lid");
+    expect(store.listAdmins().sort()).toEqual(["5511999", "777"]);
+    store.removeAdmin("5511999");
+    store.removeAdmin("5511999"); // inexistente de novo: sem erro
+    expect(store.listAdmins()).toEqual(["777"]);
+    store.removeAdmin("não-existe");
+    expect(store.listAdmins()).toEqual(["777"]);
+  });
+
+  it("auditoria: logConfigChange grava ts/actor_jid/action/detail; listConfigAudit mais novo primeiro com limit", () => {
+    store.logConfigChange("5511888@s.whatsapp.net", "chat.allow", "5555@s.whatsapp.net access=chat");
+    store.logConfigChange("5511888@s.whatsapp.net", "mode.change", "autonomous");
+    const all = store.listConfigAudit();
+    expect(all).toHaveLength(2);
+    expect(all[0].action).toBe("mode.change"); // mais novo primeiro
+    expect(all[1].action).toBe("chat.allow");
+    expect(all[0].actorJid).toBe("5511888");
+    expect(all[0].detail).toBe("autonomous");
+    expect(typeof all[0].ts).toBe("number");
+    expect(store.listConfigAudit(1)).toHaveLength(1);
+    expect(store.listConfigAudit(1)[0].action).toBe("mode.change");
+  });
+
+  it("restart: reabrir store preserva modo, acessos, admins e auditoria", () => {
+    store.setMode("autonomous");
+    store.addChat("5555@s.whatsapp.net", "Alguém");
+    store.setChatAccess("5555@s.whatsapp.net", "full");
+    store.addAdmin("777@lid");
+    store.logConfigChange("5511888@s.whatsapp.net", "admin.allow", "777");
+    store.close();
+
+    const reopened = new BridgeStore(path.join(dir, "bridge.sqlite3"));
+    expect(reopened.getMode()).toBe("autonomous");
+    expect(reopened.getChatAccess("5555@s.whatsapp.net")).toBe("full");
+    expect(reopened.listAdmins()).toEqual(["777"]);
+    expect(reopened.listConfigAudit()).toHaveLength(1);
+    reopened.close();
   });
 });

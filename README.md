@@ -1,47 +1,98 @@
 # opencode-whatsapp-bridge
 
-**Bridge WhatsApp ↔ OpenCode com aprovação humana de permissões direto no grupo.**
+**WhatsApp ↔ OpenCode bridge with human approval of permissions right in WhatsApp.**
 
-Conecta um grupo WhatsApp (via [WAHA](https://waha.devlike.pro/) rodando localmente) a um servidor `opencode serve`. Quando o agente precisa executar algo sensível (shell, escrita de arquivo), a pergunta de permissão vira uma mensagem no grupo — você responde **SIM**, **NÃO** ou **SEMPRE** e a decisão volta para o OpenCode. Sem resposta até o timeout? **Rejeita** (fail-closed).
+Português (BR): [README.pt-BR.md](README.pt-BR.md)
 
-## Arquitetura
+Connects WhatsApp conversations (via [WAHA](https://waha.devlike.pro/) running locally) to an `opencode serve` server. When the agent needs to do something sensitive (shell, file writes), the permission question becomes a WhatsApp message — you reply **YES (SIM)**, **NO (NÃO)** or **ALWAYS (SEMPRE)** and the decision goes back to OpenCode. No answer within the timeout? **Rejects** (fail-closed).
+
+> Note: WhatsApp commands are in Portuguese by design (`/mode autonomo`, `/chat allow`, `SIM/NÃO/SEMPRE`). This README translates them for readability but the commands themselves don't change.
+
+## Architecture
 
 ```
 ┌──────────────┐  webhook (HTTP)   ┌─────────────────────────────┐  Basic auth      ┌───────────────┐
-│ Grupo WhatsApp│ ⇄  X-Api-Key     │  Bridge (Node 24 + TS)      │ ⇄  eventos       │ opencode serve│
-│  (você + bot) │   WAHA local     │  · webhook :8932 (127.0.0.1)│    permission    │  (local :4096)│
-└──────────────┘                   │  · SQLite (regras SEMPRE)   │    .asked        └───────────────┘
-                                   │  · QR live :8933 (127.0.0.1)│
+│ WhatsApp      │ ⇄  X-Api-Key     │  Bridge (Node 24 + TS)      │ ⇄  permission    │ opencode serve│
+│ (you + bot)   │   WAHA local     │  · webhook :8932 (127.0.0.1)│    .asked events │  (local :4096)│
+└──────────────┘                   │  · SQLite (ALWAYS rules)    │                  └───────────────┘
+                                   │  · live QR :8933 (127.0.0.1)│
                                    └─────────────────────────────┘
 ```
 
-**Fluxo de permissão (modo `ask`):**
+**Permission flow (`ask` mode, chats with `full` access level):**
 
-1. Bridge cria a sessão no OpenCode com ruleset `ask`.
-2. OpenCode emite evento `permission.asked` (SSE).
-3. Bridge posta a pergunta no grupo WhatsApp: *quem* pediu, *o quê* (subagentes incluídos — a permissão do subagente propaga e mostra quem solicitou).
-4. Você responde no grupo: **SIM** → `once` · **SEMPRE** → `always` (persistido em SQLite, auto-responde sem WhatsApp) · **NÃO** → `reject`.
-5. Timeout (`PERMISSION_TIMEOUT_MS`, default 60s) → **`reject`**. Falha sempre para o lado seguro.
+1. Bridge creates the OpenCode session with an `ask` ruleset.
+2. OpenCode emits a `permission.asked` event (SSE).
+3. Bridge posts the question in the WhatsApp chat: *who* asked, *what* (subagents included — subagent permission propagates and shows the requester).
+4. You reply: **SIM** → `once` · **SEMPRE** → `always` (persisted in SQLite, auto-answered without WhatsApp) · **NÃO** → `reject`.
+5. Timeout (`PERMISSION_TIMEOUT_MS`, default 60s) → **`reject`**. Always fails to the safe side.
 
 ## Features
 
-- **Modos de permissão**: `ask` (pergunta no grupo), `deny-all` e `allow` (`PERMISSION_MODE`).
-- **Pergunta SIM/NÃO/SEMPRE** postada no grupo WhatsApp; **timeout → reject** (fail-closed).
-- **Regras SEMPRE persistidas** em SQLite com auto-resposta local (sem depender do WhatsApp).
-- **Multi-chat**: donos e chats registrados no store, incluindo self-chat do dono ("message yourself").
-- **Subagentes**: permissão propaga e a pergunta mostra quem pediu.
-- **Anti-eco por id de mensagem** (`SentIds`) + dedupe — o bridge não reage às próprias mensagens.
-- **Rate limit** de mensagens (`RATE_LIMIT_PER_MIN`).
-- **QR live**: página local de login para escanear o QR (`wa-bridge login`).
-- **Webhook com token opcional** (`BRIDGE_WEBHOOK_TOKEN`).
+- **Bot modes**: `restrito` (default — authorized chats only) and `autonomo` (every individual conversation replies; groups never join without explicit registration).
+- **Per-chat access levels**: `conversar` (chat only, executes nothing) and `completo` (chat + run tools, with the 🔐 SIM/NÃO/SEMPRE flow).
+- **Auto-chat (message yourself)** as the bot's administration channel.
+- **Permission modes**: `ask` (asks in the chat), `deny-all` and `allow` (`PERMISSION_MODE`).
+- **SIM/NÃO/SEMPRE question** posted in the chat; **timeout → reject** (fail-closed).
+- **ALWAYS rules persisted** in SQLite with local auto-answer (no WhatsApp dependency).
+- **Multi-chat**: owners, chats and admins in the store, including the owner's self-chat ("message yourself").
+- **Audit**: every configuration change goes to `config_audit` with the real actor.
+- **Subagents**: permission propagates and the question shows who asked.
+- **Anti-echo by message id** (`SentIds`) + dedupe — the bridge never reacts to its own messages.
+- **Message rate limit** (`RATE_LIMIT_PER_MIN`).
+- **Live QR**: local login page to scan the QR (`wa-bridge login`).
+- **Webhook with optional token** (`BRIDGE_WEBHOOK_TOKEN`).
 
-## Requisitos
+## Bot modes
+
+The bridge has **two global modes** (set from WhatsApp via `/mode`, persisted in SQLite — survives restarts; **there is no env var for the mode**):
+
+| Mode | Behavior |
+|---|---|
+| `restrito` (default) | Only **registered/authorized** conversations reach the agent. Unauthorized chats are **silently ignored** (logged, no reply). |
+| `autonomo` | **Every individual conversation** reaches the agent, entering with the `conversar` level. Groups **never** join without explicit registration. |
+
+Always ignored, in any mode: `status@broadcast`, `@broadcast`, `@newsletter` and `@meta.ai`.
+
+## Per-chat access levels
+
+Each authorized conversation has an **access level**:
+
+| Level | Behavior |
+|---|---|
+| `conversar` (`chat`) | Chat only. The agent session is created with permissions **denied** — no permission question ever reaches WhatsApp. |
+| `completo` (`full`) | Chat **+** run tools/subagents, with the current 🔐 SIM/NÃO/SEMPRE flow. |
+
+> ⚠️ **Changing the level of an already-authorized chat requires `/reload`.** The session is created when the chat first engages; a reused session is immune to the level change until reloaded.
+
+## Auto-chat (administration)
+
+The **bot's self-chat** ("message yourself") is the **administration channel**. There the owner runs configuration commands; every action is audited in `config_audit` with the JID of who actually executed it.
+
+### Configuration commands (owner only, in the auto-chat)
+
+```
+/chat status                        current mode + summary
+/chat allow <num|name> [conversar|completo]   authorizes a chat (default: conversar)
+/chat deny <num|name>               revokes a chat's authorization
+/chat list                          lists authorized chats and levels
+/mode autonomo|restrito             switches the bot mode (/mode alone shows the current one)
+/admin allow <num>                  adds an admin
+/admin deny <num>                   removes an admin
+/admin list                         lists admins
+```
+
+### Admins
+
+Contacts on the admin list (default **empty**) can use `/chat *` and `/mode *` **from their own chat** (no need for the auto-chat). `/admin *` commands are **owner-only, in the auto-chat**. Outside the auto-chat, an owner using `/chat *` gets an educational warning (nothing runs).
+
+## Requirements
 
 - **Node >= 24**
-- **WAHA** rodando localmente (fonte ou Docker), com API key.
-- **opencode serve** local (a versão validada é a 2.4.x).
+- **WAHA** running locally (source or Docker), with API key.
+- **opencode serve** locally (validated version is 2.4.x).
 
-## Instalação
+## Installation
 
 ```bash
 git clone https://github.com/G4lile00/opencode-whatsapp-bridge.git
@@ -50,154 +101,192 @@ npm ci
 npm run build
 ```
 
-Configure as variáveis de ambiente (veja `.env.example` e a tabela abaixo) e suba o bridge:
+Set the environment variables (see `.env.example` and the table below) and start the bridge:
 
 ```bash
-npm run dev        # desenvolvimento (tsx watch)
-# ou, após o build:
+npm run dev        # development (tsx watch)
+# or, after the build:
 node dist/index.js
 ```
 
-## Configuração
+## Configuration
 
-Todas as variáveis (defaults em `src/config.ts`; exemplo completo em `.env.example`):
+All variables (defaults in `src/config.ts`; full example in `.env.example`):
 
-| Variável | Default | Obrigatória | Descrição |
+| Variable | Default | Required | Description |
 |---|---|---|---|
-| `WAHA_URL` | `http://127.0.0.1:3000` | não | URL base da WAHA. |
-| `WAHA_API_KEY` | — | **sim** | API key da WAHA (header `X-Api-Key`). |
-| `WAHA_SESSION` | `bridge` | não | Nome da sessão WhatsApp na WAHA. |
-| `GROUP_NAME` | `IA` | não | Nome do grupo alvo, resolvido para JID no boot via WAHA. |
-| `GROUP_JID` | — | não | Override manual do JID do grupo (deve terminar em `@g.us`). Vazio + `GROUP_NAME` presente → resolve no boot. |
-| `OWNER_JIDS` | — | no modo `ask` | JIDs/números dos donos, separados por vírgula (`numero@s.whatsapp.net` ou `@lid`). Só dono aprova e usa comandos. |
-| `BOT_NAME` | `OpenCode` | não | Nome exibido nas perguntas de permissão no WhatsApp. |
-| `BOT_JID` | — | recomendado | JID do bot (número puro ou JID). Necessário para multi-chat e anti-eco do self-chat. |
-| `OPENCODE_URL` | `http://127.0.0.1:4096` | não | URL do `opencode serve`. |
-| `OPENCODE_DIRECTORY` | — | não | Diretório de trabalho das sessões OpenCode. |
-| `OPENCODE_USERNAME` / `OPENCODE_PASSWORD` | — | recomendado | Basic auth do `opencode serve`. |
-| `PERMISSION_MODE` | `ask` | não | `ask` \| `deny-all` \| `allow`. |
-| `PERMISSION_TIMEOUT_MS` | `60000` | não | Timeout da pergunta; expirou = reject. |
-| `DB_PATH` | `~/.local/share/wa-bridge/bridge.sqlite3` | não | Banco SQLite (regras SEMPRE, chats, donos). |
-| `RATE_LIMIT_PER_MIN` | `10` | não | Mensagens/min do dono; excedente ignorado com aviso. |
-| `LOG_LEVEL` | `info` | não | Nível de log. |
-| `BRIDGE_WEBHOOK_TOKEN` | vazio | recomendado | Se setado, exige header `X-Bridge-Token` no webhook (configure `WHATSAPP_HOOK_CUSTOM_HEADERS` na WAHA). |
-| `QR_LIVE_PORT` | `8933` | não | Porta da página de QR live (bind sempre `127.0.0.1`). |
-| `WAHA_WEBHOOK_PORT` | `8932` | não | Porta do servidor HTTP do bridge que recebe o webhook da WAHA (bind `127.0.0.1`). |
+| `WAHA_URL` | `http://127.0.0.1:3000` | no | WAHA base URL. |
+| `WAHA_API_KEY` | — | **yes** | WAHA API key (`X-Api-Key` header). |
+| `WAHA_SESSION` | `bridge` | no | WhatsApp session name in WAHA. |
+| `GROUP_NAME` | `IA` | no | Target group name, resolved to a JID at boot via WAHA. |
+| `GROUP_JID` | — | no | Manual override of the group JID (must end in `@g.us`). Empty + `GROUP_NAME` set → resolved at boot. |
+| `OWNER_JIDS` | — | in `ask` mode | Comma-separated owner JIDs/numbers (`number@s.whatsapp.net` or `@lid`). Only owners approve and run commands. |
+| `BOT_NAME` | `OpenCode` | no | Name shown in permission questions on WhatsApp. |
+| `BOT_JID` | — | recommended | Bot JID (plain number or JID). Required for multi-chat, auto-chat and self-chat anti-echo. |
+| `OPENCODE_URL` | `http://127.0.0.1:4096` | no | `opencode serve` URL. |
+| `OPENCODE_DIRECTORY` | — | no | Working directory of OpenCode sessions. |
+| `OPENCODE_USERNAME` / `OPENCODE_PASSWORD` | — | recommended | `opencode serve` basic auth. |
+| `PERMISSION_MODE` | `ask` | no | `ask` \| `deny-all` \| `allow`. |
+| `PERMISSION_TIMEOUT_MS` | `60000` | no | Question timeout; expired = reject. |
+| `DB_PATH` | `~/.local/share/wa-bridge/bridge.sqlite3` | no | SQLite database (ALWAYS rules, chats, owners, admins, bot mode, audit). |
+| `RATE_LIMIT_PER_MIN` | `10` | no | Owner messages/min; excess ignored with a warning. |
+| `LOG_LEVEL` | `info` | no | Log level. |
+| `BRIDGE_WEBHOOK_TOKEN` | empty | recommended | If set, requires the `X-Bridge-Token` header on the webhook (set `WHATSAPP_HOOK_CUSTOM_HEADERS` in WAHA). |
+| `QR_LIVE_PORT` | `8933` | no | Live QR page port (always binds `127.0.0.1`). |
+| `WAHA_WEBHOOK_PORT` | `8932` | no | Bridge HTTP server port that receives the WAHA webhook (binds `127.0.0.1`). |
 
-## Uso
+> **Note:** the bot mode (`restrito`/`autonomo`) and per-chat levels are **not** configured via env — they live in SQLite (`bot_config` table / `chats.access` column). Env vars are unchanged.
+
+## Usage
 
 ### CLI (`wa-bridge`)
 
 ```bash
-wa-bridge login        # sobe http://127.0.0.1:8933/ com o QR live e aguarda conectar
-wa-bridge status       # status do WAHA e do OpenCode
-wa-bridge permissions list            # lista regras SEMPRE
-wa-bridge permissions revoke <padrão> # revoga regras SEMPRE que casam o padrão (glob simples)
+wa-bridge login        # serves http://127.0.0.1:8933/ with the live QR and waits for connection
+wa-bridge status       # WAHA and OpenCode status
+wa-bridge permissions list            # lists ALWAYS rules
+wa-bridge permissions revoke <pattern> # revokes ALWAYS rules matching the pattern (simple glob)
 ```
 
-### Comandos no WhatsApp (só o dono)
+### WhatsApp commands
+
+**Administration (owner only, in the auto-chat / "message yourself"):**
 
 ```
-/help                          lista os comandos
-/status                        status geral
-/owners                        lista donos
-/add-owner <jid|número>        adiciona dono
-/remove-owner <jid|número>     remove dono
-/chats                         chats registrados
-/add-chat <número> [nome]      registra chat
-/remove-chat <número|nome>     remove chat
-/groups                        grupos do WhatsApp
-/add-group <nome>              registra grupo como chat alvo
-/remove-group <nome>           remove grupo
-/permissions                   lista regras SEMPRE
-/revoke [padrão]               revoga regra SEMPRE
-/reload                        recarrega a sessão do chat (contexto novo)
+/help                          lists commands
+/status                        general status
+/owners                        lists owners
+/add-owner <jid|number>        adds an owner
+/remove-owner <jid|number>     removes an owner
+/chats                         registered chats
+/add-chat <number> [name]      registers a chat
+/remove-chat <number|name>     removes a chat
+/groups                        WhatsApp groups
+/add-group <name>              registers a group as a target chat
+/remove-group <name>           removes a group
+/permissions                   lists ALWAYS rules
+/revoke [pattern]              revokes an ALWAYS rule
+/reload                        reloads the chat's session (fresh context)
 ```
 
-### Aprovação no grupo
+**Mode/chat configuration (owner in the auto-chat; admins from their own chat):**
 
-Quando o agente pede permissão, chega algo como:
+```
+/chat status                                  current mode + summary
+/chat allow <num|name> [conversar|completo]   authorizes a chat (default: conversar)
+/chat deny <num|name>                         revokes authorization
+/chat list                                    lists authorized chats
+/mode autonomo|restrito                       switches the bot mode
+/admin allow|deny <num> / admin list          manages admins (owner only, auto-chat)
+```
+
+### Real-world example
+
+WhatsApp sequence, from zero to autonomous mode with a known contact executing:
+
+```
+You (auto-chat):   /mode
+Bot:               modo atual: restrito
+You (auto-chat):   /chat allow 5511999999999999 completo
+Bot:               chat 5511999999999999 autorizado — nível: completo
+You (auto-chat):   /chat list
+Bot:               5511999999999999 — completo
+You (auto-chat):   /mode autonomo
+Bot:               modo alterado para: autonomo
+Contact 5511...:   hi, can you run the tests?
+Bot:               🔐 OpenCode quer executar `shell`: `npm test`
+                   Responda SIM / NÃO / SEMPRE (60s)
+You (auto-chat):   SIM
+Bot:               ✅ aprovado — 42 tests passed
+```
+
+A **stranger** messaging the bot in `autonomo` mode enters with the `conversar` level — they can chat but **never** trigger a permission question (their session is born with permissions denied).
+
+### Approval in the chat (`full` level)
+
+When the agent asks for permission, something like this arrives:
 
 > 🔐 **OpenCode** quer executar `shell`: `rm -rf ./build`
 > Responda SIM / NÃO / SEMPRE (60s)
 
-- **SIM** → aprova só esta vez.
-- **SEMPRE** → grava regra no SQLite (ex.: `[shell] rm -rf ./build`); próximas idênticas são auto-aprovadas. Revogue com `/revoke <padrão>`.
-- **NÃO** (ou silêncio até o timeout) → rejeita.
+- **SIM** → approves only this time.
+- **SEMPRE** → stores the rule in SQLite (e.g. `[shell] rm -rf ./build`); identical future asks are auto-approved. Revoke with `/revoke <pattern>`.
+- **NÃO** (or silence until the timeout) → rejects.
 
-## Mídia
+## Media
 
-O bridge aceita mídia enviada pelo WhatsApp e a entrega ao OpenCode como
-**arquivo em disco + instrução textual no prompt** (o servidor 2.4.4 aceita
-apenas `{text}` no POST /prompt — detalhes em `docs/architecture.md`).
+The bridge accepts media sent via WhatsApp and delivers it to OpenCode as
+**a file on disk + a textual instruction in the prompt** (server 2.4.4 only
+accepts `{text}` in POST /prompt — details in `docs/architecture.md`).
 
-**Tipos suportados:** `image/*`, `audio/*`, `video/*` e `application/pdf`.
-Outros mimetypes recebem uma mensagem explicando os tipos aceitos.
+**Supported types:** `image/*`, `audio/*`, `video/*` and `application/pdf`.
+Other mimetypes get a message explaining the accepted types.
 
-**Como funciona:**
-1. Mensagem com mídia passa pelas MESMAS regras de sempre (dono/chat-only,
-   `PERMISSION_MODE`, dedupe, rate limit) — mídia nunca pula permissões.
-2. O bridge baixa o arquivo via WAHA (`GET /api/files`) e grava em
-   `MEDIA_TMP_DIR` (default: `tmp/` ao lado do `DB_PATH`).
-3. Vídeo: o bridge extrai até `MEDIA_VIDEO_FRAMES` keyframes com ffmpeg
-   (ffmpeg precisa estar no PATH; sem ele, mensagem clara de erro).
-4. O prompt ganha um addendum textual com o(s) caminho(s) do(s) arquivo(s)
-   e o mimetype — o agente OpenCode lê do disco.
-5. Após o ciclo (resposta, timeout ou erro), os arquivos são apagados.
+**How it works:**
+1. A media message goes through the SAME rules as always (owner/chat-only,
+   `PERMISSION_MODE`, dedupe, rate limit) — media never skips permissions.
+2. The bridge downloads the file via WAHA (`GET /api/files`) and writes it to
+   `MEDIA_TMP_DIR` (default: `tmp/` next to `DB_PATH`).
+3. Video: the bridge extracts up to `MEDIA_VIDEO_FRAMES` keyframes with ffmpeg
+   (ffmpeg must be on PATH; otherwise a clear error message).
+4. The prompt gets a textual addendum with the file path(s) and mimetype —
+   the OpenCode agent reads from disk.
+5. After the cycle (reply, timeout or error), the files are deleted.
 
-**Limites e envs:** `MEDIA_MAX_MB` (default 20; excedente → mensagem de
-limite), `MEDIA_TMP_DIR`, `PROMPT_MEDIA_TIMEOUT_MS` (default 240000),
+**Limits and envs:** `MEDIA_MAX_MB` (default 20; over the limit → limit
+message), `MEDIA_TMP_DIR`, `PROMPT_MEDIA_TIMEOUT_MS` (default 240000),
 `MEDIA_VIDEO_FRAMES` (default 3).
 
-**Transcrição de áudio local (opcional, whisper.cpp):**
-áudio pode ser transcrito localmente com [whisper.cpp](https://github.com/ggml-org/whisper.cpp) — sem
-nenhuma API externa (o conteúdo do áudio nunca sai da máquina). Pipeline:
-download → `ffmpeg -ar 16000 -ac 1` → `whisper-cli` → texto entra no prompt
-como `[Áudio recebido, transcrição: "..."]`. Se a transcrição falhar, o
-agente recebe instrução explícita de avisar que não conseguiu ouvir (nunca
-silêncio). Desligada por padrão (`WHISPER_ENABLED=0`).
+**Local audio transcription (optional, whisper.cpp):**
+audio can be transcribed locally with [whisper.cpp](https://github.com/ggml-org/whisper.cpp) — no
+external API (audio content never leaves the machine). Pipeline:
+download → `ffmpeg -ar 16000 -ac 1` → `whisper-cli` → text enters the prompt
+as `[Áudio recebido, transcrição: "..."]`. If transcription fails, the
+agent is explicitly instructed to say it couldn't listen (never silence).
+Off by default (`WHISPER_ENABLED=0`).
 
-Requisitos:
-- binário `whisper-cli` compilado (testado com v1.9.x);
-- modelo `.ggml` baixado (recomendado: `ggml-small-q5_1.bin`, ~182 MB —
-  bom equilíbrio qualidade/velocidade para PT-BR);
-- ffmpeg no PATH.
+Requirements:
+- a compiled `whisper-cli` binary (tested with v1.9.x);
+- a downloaded `.ggml` model (recommended: `ggml-small-q5_1.bin`, ~182 MB —
+  good quality/speed balance for PT-BR);
+- ffmpeg on PATH.
 
-Envs: `WHISPER_ENABLED` (default `0`; `1`/`true` liga), `WHISPER_BIN`
-(caminho do `whisper-cli`), `WHISPER_MODEL` (caminho do `.ggml`),
+Envs: `WHISPER_ENABLED` (default `0`; `1`/`true` enables), `WHISPER_BIN`
+(`whisper-cli` path), `WHISPER_MODEL` (`.ggml` path),
 `WHISPER_TIMEOUT_MS` (default 120000), `WHISPER_LANGUAGE` (default `pt`).
-Exemplo: `WHISPER_ENABLED=1 WHISPER_BIN=~/Code/whisper.cpp/build/bin/whisper-cli
+Example: `WHISPER_ENABLED=1 WHISPER_BIN=~/Code/whisper.cpp/build/bin/whisper-cli
 WHISPER_MODEL=~/.local/share/wa-bridge/models/ggml-small-q5_1.bin`.
 
-**Limitações conhecidas:**
-- Áudio sem whisper: o bridge envia o arquivo e instrui o agente a
-  transcrever SE ele tiver capability para isso; não há transcrição
-  garantida nesse caminho.
-- Vídeo: frames são keyframes em ordem de aparição, sem timestamp exato
-  por frame; vídeos muito curtos podem gerar 1 frame.
-- Qualquer falha (download, tamanho, tipo, ffmpeg) responde com mensagem
-  explícita no chat — o bridge nunca fica em silêncio.
+**Known limitations:**
+- Audio without whisper: the bridge sends the file and instructs the agent to
+  transcribe it IF it has that capability; no guaranteed transcription on that path.
+- Video: frames are keyframes in order of appearance, without exact per-frame
+  timestamps; very short videos may produce 1 frame.
+- Any failure (download, size, type, ffmpeg) answers with an explicit message
+  in the chat — the bridge never goes silent.
 
-## ⚠️ Segurança — leia antes de usar
+## ⚠️ Security — read before using
 
-- **Fail-closed por design**: sem resposta dentro do timeout, a permissão é **rejeitada**. É isso que garante que um WhatsApp fora do ar nunca vire "aprova tudo".
-- **`PERMISSION_MODE=allow` desliga TODA aprovação humana.** Use só em ambiente descartável.
-- **Regras SEMPRE genéricas auto-aprovam tudo.** Uma regra como `bash *` (ou padrões muito largos) remove o elo humano. Prefira padrões específicos e revise com `/permissions`.
-- **O ruleset do agente no OpenCode é o elo real de segurança.** O bridge é uma camada de conveniência de aprovação — o que define o que pede permissão é a config do agente/servidor. Não trate o bridge como sandbox.
-- Por padrão tudo escuta em `127.0.0.1`. Não exponha o webhook do bridge, a página de QR ou a WAHA para a rede. Veja [SECURITY.md](SECURITY.md).
+- **Fail-closed by design**: no answer within the timeout and the permission is **rejected**. That's what guarantees a WhatsApp outage never becomes "approve everything".
+- **`PERMISSION_MODE=allow` turns off ALL human approval.** Use only in disposable environments.
+- **Generic ALWAYS rules auto-approve everything.** A rule like `bash *` (or very broad patterns) removes the human link. Prefer specific patterns and review with `/permissions`.
+- **The agent's ruleset in OpenCode is the real security link.** The bridge is an approval-convenience layer — what defines what asks for permission is the agent/server config. Don't treat the bridge as a sandbox.
+- **`autonomo` mode opens the bot to ANY contact.** Prefer `restrito` as the default and the `conversar` level for strangers. See [SECURITY.md](SECURITY.md).
+- By default everything binds to `127.0.0.1`. Don't expose the bridge webhook, the QR page or WAHA to the network. See [SECURITY.md](SECURITY.md).
 
 ## Known limitations
 
-- **Automação/agendador:** quando o agente é acionado por automação (scheduler/cron, fora do ciclo prompt→resposta do bridge), o prompt cru é entregue **sem as partes/attachments** — o bridge não consegue repassar attachments nesse caminho (issue aberta).
-- **`/chats` exige store na WAHA:** o endpoint `/chats` da WAHA só funciona com o **store configurado**; a resolução `GROUP_NAME` → JID feita no boot depende dele. Sem store, configure `GROUP_JID` manualmente.
-- **WhatsApp não-oficial:** a WAHA (modo NOWEB) usa o protocolo web do WhatsApp de forma **não-oficial** — há risco real de **ban do número**. Use um número dedicado e rode tudo local (WAHA, bridge e `opencode serve` em `127.0.0.1`).
+- **Automation/scheduler:** when the agent is triggered by automation (scheduler/cron, outside the bridge's prompt→reply cycle), the raw prompt is delivered **without parts/attachments** — the bridge can't forward attachments on that path (open issue).
+- **`/chats` requires the WAHA store:** the WAHA `/chats` endpoint only works with the **store configured**; the `GROUP_NAME` → JID resolution done at boot depends on it. Without the store, set `GROUP_JID` manually.
+- **New level only applies with `/reload`:** changing the level of an already-authorized chat requires `/reload` — a reused session is immune to the change.
+- **Unofficial WhatsApp:** WAHA (NOWEB mode) uses the WhatsApp web protocol **unofficially** — there is a real risk of **number ban**. Use a dedicated number and run everything locally (WAHA, bridge and `opencode serve` on `127.0.0.1`).
 
-## Documentação
+## Documentation
 
-- [docs/architecture.md](docs/architecture.md) — contratos técnicos (env, tipos, HTTP da WAHA e do OpenCode, regras de grupo).
-- [SECURITY.md](SECURITY.md) — modelo de ameaças e como reportar vulnerabilidades.
-- [CONTRIBUTING.md](CONTRIBUTING.md) — como contribuir.
+- [docs/architecture.md](docs/architecture.md) — technical contracts (env, types, WAHA and OpenCode HTTP, group rules).
+- [SECURITY.md](SECURITY.md) — threat model and how to report vulnerabilities.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — how to contribute.
 
-## Licença
+## License
 
 [MIT](LICENSE) — © 2026 Vicente

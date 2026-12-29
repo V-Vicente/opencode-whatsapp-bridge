@@ -89,6 +89,19 @@ export class ConfigError extends Error {
 const PLACEHOLDER_GROUP_JID = "REPLACE_WITH_GROUP_JID@g.us";
 const DEFAULT_GROUP_NAME = "IA";
 
+/**
+ * Marcador literal de resposta da bridge (anti-eco por prefixo). Toda saída
+ * do bridge recebe este prefixo; no inbound, mensagem que começa com ele é
+ * descartada como eco ANTES de qualquer roteamento.
+ */
+export const RESPONSE_MARKER = "*Padmé :*";
+
+/** Aplica o marcador uma única vez (idempotente), com linha em branco após ele. */
+export function withResponseMarker(text: string): string {
+  if (text === "" || text.startsWith(RESPONSE_MARKER)) return text;
+  return `${RESPONSE_MARKER}\n\n${text}`;
+}
+
 function required(env: Record<string, string | undefined>, name: string): string {
   const value = env[name]?.trim();
   if (!value) {
@@ -144,6 +157,18 @@ export function isSelfChat(chatJid: string, botJid: string): boolean {
   const bot = normalizeUserPart(botJid);
   if (!bot) return false;
   return normalizeUserPart(chatJid) === bot;
+}
+
+/**
+ * Self-chat contra um CONJUNTO de JIDs do bot (fix E2E G2): o auto-chat real
+ * chega como @lid do bot com número DIFERENTE do @c.us do BOT_JID — o boot
+ * resolve me.id/me.lid da sessão WAHA e a checagem casa o chatJid contra
+ * QUALQUER forma conhecida, por user-part.
+ */
+export function isSelfChatAny(chatJid: string, botJids: readonly string[]): boolean {
+  const user = normalizeUserPart(chatJid);
+  if (!user) return false;
+  return botJids.some((b) => normalizeUserPart(b) === user);
 }
 
 function parseList(raw: string): string[] {

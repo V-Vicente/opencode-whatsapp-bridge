@@ -56,3 +56,7 @@ export type PermissionEvent = {
   save?: string[];
   originAgent?: string;
 };
+
+// feat/auto-chat-modes (contratos: docs/plans/contracts-auto-chat.md)
+export type ChatAccess = "chat" | "full";
+export type BotMode = "restricted" | "autonomous";

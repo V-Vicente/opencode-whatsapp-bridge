@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
 
 import { isSelfChat, normalizeUserPart } from "../src/config.js";
-import { classifyFromMe, SentIds } from "../src/sent-ids.js";
+import { classifyFromMe, normalizeMessageId, SentIds } from "../src/sent-ids.js";
 
 const BOT = "5511000000000";
 
@@ -10,7 +10,7 @@ function classify(over: Partial<Parameters<typeof classifyFromMe>[0]> = {}) {
     fromMe: true,
     chatJid: "5511000000000@s.whatsapp.net",
     id: "MSG-1",
-    botJid: BOT,
+    botJids: [BOT],
     sentIds: new SentIds(),
     ...over,
   });
@@ -59,6 +59,28 @@ describe("SentIds", () => {
     vi.setSystemTime(11 * 60 * 1000);
     expect(sent.isEcho("MSG-1")).toBe(false);
   });
+
+  it("normaliza id: keyId cru do sendText casa com id serializado do webhook", () => {
+    expect(normalizeMessageId("3EB0ABC")).toBe("3EB0ABC");
+    expect(normalizeMessageId("true_3187419385937@lid_3EB0ABC")).toBe("3EB0ABC");
+    expect(normalizeMessageId("true_120363@g.us_3EB0ABC_5511999@s.whatsapp.net")).toBe("3EB0ABC");
+    const sent = new SentIds();
+    sent.record("3EB0ABC");
+    expect(sent.isEcho("true_3187419385937@lid_3EB0ABC")).toBe(true);
+    expect(sent.isEcho("true_120363@g.us_3EB0ABC_5511999@s.whatsapp.net")).toBe(true);
+    expect(sent.isEcho("true_3187419385937@lid_OUTRO")).toBe(false);
+  });
+
+  it("fallback por texto: eco idêntico é reconhecido na janela curta e expira", () => {
+    vi.useFakeTimers();
+    const sent = new SentIds();
+    vi.setSystemTime(0);
+    sent.recordText("resposta enviada");
+    expect(sent.isEchoText("resposta enviada")).toBe(true);
+    expect(sent.isEchoText("outra")).toBe(false);
+    vi.setSystemTime(61_000);
+    expect(sent.isEchoText("resposta enviada")).toBe(false);
+  });
 });
 
 describe("classifyFromMe", () => {
@@ -67,7 +89,7 @@ describe("classifyFromMe", () => {
     sent.record("RESPOSTA-1");
     expect(classify({ id: "RESPOSTA-1", sentIds: sent })).toBe("echo");
     // eco tem prioridade sobre self-chat
-    expect(classify({ id: "RESPOSTA-1", sentIds: sent, botJid: "" })).toBe("echo");
+    expect(classify({ id: "RESPOSTA-1", sentIds: sent, botJids: [""], })).toBe("echo");
   });
 
   it("self-chat-owner: !eco && chatJid é self-chat do bot (inclui @lid)", () => {
@@ -81,5 +103,12 @@ describe("classifyFromMe", () => {
     ).toBe("from-me-other");
     // !fromMe por convenção cai fora das classes "de mim"
     expect(classify({ fromMe: false, chatJid: "1203630@g.us" })).toBe("from-me-other");
+  });
+
+  it("eco por texto (fallback) tem prioridade sobre self-chat-owner", () => {
+    const sent = new SentIds();
+    sent.recordText("resposta recém-enviada");
+    expect(classify({ id: "ID-NOVO", text: "resposta recém-enviada", sentIds: sent })).toBe("echo");
+    expect(classify({ id: "ID-NOVO", text: "msg do dono", sentIds: sent })).toBe("self-chat-owner");
   });
 });

@@ -240,6 +240,17 @@ describe("sendText e sessionStatus", () => {
     });
   });
 
+  it("sendText extrai id de key.id (WAMessage cru do NOWEB/Baileys)", async () => {
+    const { impl } = fetchMock([
+      (url) =>
+        url.includes("/api/sendText")
+          ? jsonResponse({ key: { id: "3EB0KEYID", remoteJid: "1203630@g.us", fromMe: true } })
+          : undefined,
+    ]);
+    const client = new WahaClient(makeConfig(), { fetchImpl: impl });
+    await expect(client.sendText("1203630@g.us", "olá")).resolves.toEqual({ id: "3EB0KEYID" });
+  });
+
   it("sendText com erro HTTP lança WahaError com status", async () => {
     const { impl } = fetchMock([() => new Response("err", { status: 500 })]);
     const client = new WahaClient(makeConfig(), { fetchImpl: impl });
@@ -643,6 +654,62 @@ describe("WahaClient.downloadMedia (A2)", () => {
     const client = new WahaClient(cfg, { fetchImpl: slow });
     await expect(client.downloadMedia({ file: "x" }, { maxBytes: 10, timeoutMs: 20 })).rejects.toThrow();
   }, 5000);
+});
+
+describe("getSessionMe (fix E2E G2 — identidade c.us + lid do bot)", () => {
+  function makeClient(routes?: Array<(url: string, init?: RequestInit) => Response | undefined>) {
+    const { impl, calls } = fetchMock(routes);
+    const client = new WahaClient(makeConfig({ WAHA_SESSION: "eduarda" }), { fetchImpl: impl });
+    return { client, calls };
+  }
+
+  it("usa GET /api/{session}/me quando disponível", async () => {
+    const { client, calls } = makeClient([
+      (url) =>
+        url.endsWith("/api/eduarda/me")
+          ? jsonResponse({ id: "5547933827298@c.us", lid: "3187419385937@lid", pushName: "V" })
+          : undefined,
+    ]);
+    await expect(client.getSessionMe()).resolves.toEqual({
+      id: "5547933827298@c.us",
+      lid: "3187419385937@lid",
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("404 na rota dedicada → fallback para /api/sessions/{session} extraindo me (build antiga da WAHA)", async () => {
+    const { client, calls } = makeClient([
+      (url) => (url.endsWith("/api/eduarda/me") ? jsonResponse({ message: "Cannot GET" }, 404) : undefined),
+      (url) =>
+        url.endsWith("/api/sessions/eduarda")
+          ? jsonResponse({
+              name: "eduarda",
+              status: "WORKING",
+              me: { id: "5547933827298@c.us", pushName: "Vicenn", lid: "3187419385937@lid" },
+            })
+          : undefined,
+    ]);
+    await expect(client.getSessionMe()).resolves.toEqual({
+      id: "5547933827298@c.us",
+      lid: "3187419385937@lid",
+    });
+    expect(calls).toHaveLength(2);
+  });
+
+  it("sem me nos dois endpoints → objeto vazio (bridge degrada para BOT_JID)", async () => {
+    const { client } = makeClient([
+      (url) => (url.endsWith("/api/eduarda/me") ? jsonResponse({}, 404) : undefined),
+      (url) => (url.endsWith("/api/sessions/eduarda") ? jsonResponse({ name: "eduarda" }) : undefined),
+    ]);
+    await expect(client.getSessionMe()).resolves.toEqual({});
+  });
+
+  it("erro não-404 na dedicada PROPAGA (não mascara falha de rede/auth)", async () => {
+    const { client } = makeClient([
+      (url) => (url.endsWith("/api/eduarda/me") ? jsonResponse({ error: "x" }, 401) : undefined),
+    ]);
+    await expect(client.getSessionMe()).rejects.toThrow();
+  });
 });
 
 describe("normalizeQuoted / quoted em normalizeMessage (feat/quoted-context-reply)", () => {

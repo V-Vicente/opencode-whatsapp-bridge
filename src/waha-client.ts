@@ -547,10 +547,13 @@ export class WahaClient {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ session: this.config.wahaSession, chatId: chatJid, text }),
-    })) as { id?: unknown; data?: { id?: unknown } };
+    })) as { id?: unknown; data?: { id?: unknown }; key?: { id?: unknown } };
     const id =
       (typeof json.id === "string" && json.id) ||
       (typeof json.data?.id === "string" && json.data.id) ||
+      // NOWEB (Baileys): sendText devolve o WAMessage cru com o id em key.id
+      // (sem top-level `id`) — sem isto nenhum id era gravado no SentIds.
+      (typeof json.key?.id === "string" && json.key.id) ||
       "";
     return id !== "" ? { id } : {};
   }
@@ -580,6 +583,36 @@ export class WahaClient {
       throw new WahaError("QR raw sem campo value (esperado {value})");
     }
     return { image, json: { mimetype: json.mimetype ?? "image/png", data: json.data }, raw: { value: raw.value } };
+  }
+
+  /**
+   * GET /api/{session}/me → identidade da sessão (fix E2E G2). Fonte:
+   * sessions.controller.ts:96 (@Get(':session/me')) → MeInfo
+   * {id (@c.us), lid? (@lid), jid? (com device), pushName}. O auto-chat real
+   * chega como @lid com número DIFERENTE do @c.us — sem isso o self-chat não
+   * casa e o anti-eco descarta a conversa do dono.
+   */
+  async getSessionMe(): Promise<{ id?: string; lid?: string }> {
+    const extract = (me: { id?: unknown; lid?: unknown }) => ({
+      ...(typeof me?.id === "string" ? { id: me.id } : {}),
+      ...(typeof me?.lid === "string" ? { lid: me.lid } : {}),
+    });
+    try {
+      const me = (await this.requestJson(
+        `/api/${encodeURIComponent(this.config.wahaSession)}/me`,
+      )) as { id?: unknown; lid?: unknown };
+      return extract(me);
+    } catch (err) {
+      // 404 = build da WAHA sem a rota dedicada (produção, E2E G2): cai para
+      // GET /api/sessions/{session}, que retorna SessionInfo COM `me`
+      // {id (@c.us), lid} — mesma informação, fonte confirmada ao vivo.
+      // Outros erros (401, rede) PROPAGAM — não mascara falha real.
+      if (!(err instanceof WahaError) || err.status !== 404) throw err;
+      const info = (await this.requestJson(
+        `/api/sessions/${encodeURIComponent(this.config.wahaSession)}`,
+      )) as { me?: { id?: unknown; lid?: unknown } };
+      return extract(info?.me ?? {});
+    }
   }
 
   /** GET /api/sessions/{session} → status (WORKING|SCAN_QR_CODE|FAILED|...). */
@@ -704,6 +737,11 @@ export class WahaAdapter implements ChannelAdapter {
 
   onMessage(cb: (msg: InboundMessage) => void): void {
     this.handler = cb;
+  }
+
+  /** Identidade da sessão (me.id/me.lid) — usado pelo bridge p/ botJids. */
+  getSessionMe(): Promise<{ id?: string; lid?: string }> {
+    return this.client.getSessionMe();
   }
 
   onSessionStatus(cb: (status: string) => void): void {

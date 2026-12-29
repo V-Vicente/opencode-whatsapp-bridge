@@ -14,7 +14,8 @@
 import type { Logger } from "pino";
 
 import { parseDecision } from "./decisions.js";
-import { isSelfChat, type Config } from "./config.js";
+import { RESPONSE_MARKER, isSelfChat, isSelfChatAny, withResponseMarker, type Config } from "./config.js";
+import { routeDecision } from "./router.js";
 import type { BridgeStore } from "./store.js";
 import { SentIds, classifyFromMe as classifyFromMeSentIds, type FromMeClass as SentFromMeClass } from "./sent-ids.js";
 import type { InboundMessage, PermissionDecision, PermissionEvent, PermissionMode } from "./types.js";
@@ -78,6 +79,13 @@ export interface ChannelAdapter {
   /** Chunking é responsabilidade do adapter; retorno com ids é opcional. */
   sendMessage(chatJid: string, text: string): Promise<SendResult | void>;
   onMessage(cb: (msg: InboundMessage) => void): void;
+  /**
+   * Opcional: identidade da sessão WAHA (GET /api/{session}/me → {id, lid}).
+   * O bridge usa para reconhecer o auto-chat em TODAS as formas do JID do
+   * bot (@c.us E @lid, fix E2E G2). Ausente/falhando = degrada para o
+   * BOT_JID do env (self-chat @lid não casa — documentado em teste).
+   */
+  getSessionMe?(): Promise<{ id?: string; lid?: string }>;
 }
 
 /** Módulo de permissões (implementado por permissions.ts, B4). */
@@ -269,18 +277,59 @@ export function startBridge(deps: {
   // DESLIGADO = comportamento atual (só o grupo "IA").
   const botJid: string | undefined = (config as Partial<Record<"botJid", string>>).botJid;
   const multiChat = botJid !== undefined && botJid !== "";
+
+  // Conjunto de JIDs do bot por USER-PART (fix E2E G2): BOT_JID do env +
+  // user-part de me.id e me.lid da sessão WAHA. O auto-chat real chega como
+  // @lid com número DIFERENTE do @c.us — casar só BOT_JID descartava TODA
+  // mensagem do dono como "eco (fromMe)" antes do router.
+  const botJids = new Set<string>();
+  if (multiChat && botJid) botJids.add(botJid);
+  let meResolved = false;
+  let meWarned = false;
+  async function resolveBotJids(): Promise<void> {
+    if (!multiChat || meResolved) return;
+    const getMe = adapter.getSessionMe;
+    if (getMe === undefined) return;
+    try {
+      const me = await getMe.call(adapter);
+      for (const jid of [me?.id, me?.lid]) {
+        const user = typeof jid === "string" ? jid.split("@")[0] : "";
+        if (user) botJids.add(user);
+      }
+      meResolved = true;
+      logger?.info(
+        { botJids: [...botJids] },
+        "self-chat do bot resolvido via me da sessão WAHA (c.us + lid)",
+      );
+    } catch (err) {
+      // Degradação graciosa: segue com o BOT_JID do env; retry na 1ª inbound.
+      if (!meWarned) {
+        meWarned = true;
+        logger?.warn(
+          { err },
+          "falha ao resolver me da sessão WAHA — self-chat casa só o BOT_JID do env (auto-chat @lid pode não casar; nova tentativa na próxima mensagem)",
+        );
+      }
+    }
+  }
+  void resolveBotJids();
   // store.listChats() já existe (ciclo 2, commit "store de owners e chats"),
   // mas a leitura continua defensiva para não acoplar o bridge ao store novo
   // em ambientes com store antigo.
-  function registeredChats(): string[] {
-    if (!multiChat) return [];
-    try {
-      const list = (store as unknown as { listChats?: () => RegisteredChat[] }).listChats?.();
-      return Array.isArray(list) ? list.map((c) => c.chatJid) : [];
-    } catch {
-      return [];
-    }
+
+  // Boot do auto-chat (feat/auto-chat-modes): o grupo-alvo legado (GROUP_JID,
+  // grupo "IA") PRECISA estar registrado com access 'full' — sem isso, no
+  // modo restrito o router o descartaria ("nao-autorizada") e o comportamento
+  // legado quebraria. Idempotente: só registra quando não há access (novo
+  // registro herda 'full' = dono conversa livre + PERMISSION_MODE, como hoje).
+  function ensureLegacyGroupAccess(): void {
+    if (!groupResolved()) return;
+    if (store.getChatAccess(groupJid) !== undefined) return;
+    store.addGroup(groupJid, config.groupName);
+    store.setChatAccess(groupJid, "full");
+    logger?.info({ groupJid }, "grupo-alvo legado registrado com access 'full'");
   }
+  ensureLegacyGroupAccess();
 
   // Fila de execução: um prompt roda por vez (serialização por chat).
   let queue: Promise<void> = Promise.resolve();
@@ -302,10 +351,17 @@ export function startBridge(deps: {
     text: string,
     opts: { sessionId?: string } = {},
   ): Promise<void> {
-    const result: SendResult | void = await adapter.sendMessage(chatJid, text);
+    // Ponto único do prefixo anti-eco: toda saída do bridge leva o marcador.
+    const marked = withResponseMarker(text);
+    const result: SendResult | void = await adapter.sendMessage(chatJid, marked);
+    // Fallback por texto: grava SEMPRE (mesmo sem id no retorno do adapter).
+    // Grava o texto marcado e o corpo original: cobre eco com prefixo
+    // alterado/atribuição errada mas texto idêntico ao enviado.
+    sentIdsCache.recordText(marked);
+    if (marked !== text) sentIdsCache.recordText(text);
     if (result && typeof result === "object") {
       for (const id of result.ids ?? (result.id !== undefined ? [result.id] : [])) {
-        sentIds?.record(id);
+        sentIdsCache.record(id);
       }
     }
     // Log de outbound (W5/W6): PONTO ÚNICO de saída do bridge — toda resposta
@@ -346,8 +402,15 @@ export function startBridge(deps: {
       opencode.markOwnSession?.(existing.sessionId);
       return Promise.resolve(existing.sessionId);
     }
+    // Nível de acesso do chat (feat/auto-chat-modes): access 'chat' = sessão
+    // com permissionAction "deny" FIXO — nada pergunta no WhatsApp. access
+    // 'full' (ou chat sem registro, ex.: self-chat/grupo-alvo legado) =
+    // action derivado de PERMISSION_MODE (fluxo atual). IMPORTANTE: sessão
+    // REUSADA do store (existing) é IMUNE — o action é definido só na
+    // criação; trocar o nível do chat exige /reload (recria a sessão).
+    const access = store.getChatAccess(chatJid);
     const opts: { permissionAction: PermissionAction; directory?: string } = {
-      permissionAction: permissionActionFor(config.permissionMode),
+      permissionAction: access === "chat" ? "deny" : permissionActionFor(config.permissionMode),
     };
     if (config.opencodeDirectory !== undefined) opts.directory = config.opencodeDirectory;
     return opencode.createSession(opts)
@@ -494,23 +557,37 @@ export function startBridge(deps: {
    */
   function classifyFromMeMessage(
     msg: InboundMessage,
-    botJid: string | undefined,
     cache: SentIds,
   ): "eco" | "self-chat-owner" | null {
     if (!msg.fromMe) return null;
-    if (botJid === undefined || botJid === "") return "eco"; // multi-chat desligado: anti-eco atual
+    if (!multiChat) return "eco"; // multi-chat desligado: anti-eco atual
     const cls: SentFromMeClass = classifyFromMeSentIds({
       fromMe: true,
       chatJid: msg.chatJid,
       id: msg.id,
-      botJid,
+      text: msg.text,
+      botJids: [...botJids],
       sentIds: cache,
     });
+    // AUTO-CHAT NUNCA É ECO (fix E2E G2): self-chat (qualquer forma do JID
+    // do bot) com fromMe é o DONO digitando; degradação: se o me ainda não
+    // resolveu, o anti-eco legado devolve "eco" e a msg é descartada.
     return cls === "self-chat-owner" ? "self-chat-owner" : "eco";
   }
 
-  function handleMessage(msg: InboundMessage): void {
-    // 0. Dedupe: WAHA re-entrega o mesmo payload em `message` E `message.any`.
+  function handleMessage(msg: InboundMessage, retryAfterResolve = false): void {
+    // 0. Resolução do me pendente (boot com WAHA offline): tenta DE NOVO e
+    // re-processa esta mensagem após a resolução — sem isso a 1ª mensagem do
+    // auto-chat @lid pós-boot seria descartada como eco. ANTES do dedupe:
+    // o re-processamento precisa ver a mensagem como "nova" (a 1ª passada
+    // não a registra). Dedupe continua protegendo reentrega dupla do WAHA.
+    if (!retryAfterResolve && multiChat && !meResolved && adapter.getSessionMe !== undefined) {
+      void resolveBotJids()
+        .then(() => handleMessage(msg, true))
+        .catch(() => {});
+      return;
+    }
+    // 1. Dedupe: WAHA re-entrega o mesmo payload em `message` E `message.any`.
     if (dedupe.isDuplicate(msg)) {
       logger?.info({ chatJid: msg.chatJid, id: msg.id }, "mensagem descartada: duplicada (dedupe)");
       return;
@@ -522,10 +599,18 @@ export function startBridge(deps: {
       return;
     }
 
-    // 1. Anti-eco (ciclo 2): eco do próprio bot é descartado em QUALQUER chat;
-    //    no self-chat, fromMe SEM id no cache de enviados é o DONO digitando
-    //    ("message yourself") — segue como dono.
-    const fromMeClass = classifyFromMeMessage(msg, botJid, sentIdsCache);
+    // 1. Anti-eco por prefixo (camada extra, vale para fromMe true/false):
+    //    qualquer mensagem cujo texto começa com o marcador das respostas da
+    //    bridge é eco e nunca vira prompt/comando.
+    if (msg.text.startsWith(RESPONSE_MARKER)) {
+      logger?.info({ chatJid: msg.chatJid, id: msg.id }, "mensagem descartada: eco (prefixo Padmé)");
+      return;
+    }
+
+    // 1b. Anti-eco (ciclo 2): eco do próprio bot é descartado em QUALQUER chat;
+    //     no self-chat, fromMe SEM id no cache de enviados é o DONO digitando
+    //     ("message yourself") — segue como dono.
+    const fromMeClass = classifyFromMeMessage(msg, sentIdsCache);
     if (fromMeClass === "eco") {
       logger?.info({ chatJid: msg.chatJid, id: msg.id }, "mensagem descartada: eco (fromMe)");
       return;
@@ -541,27 +626,29 @@ export function startBridge(deps: {
       logger?.warn({ err, chatJid: msg.chatJid }, "falha no log de mensagem (não bloqueia o fluxo)");
     }
 
-    // 2. Classificação do chat. Sem BOT_JID, multi-chat desligado: tudo que
-    //    não é o grupo-alvo é "desconhecido" (comportamento atual).
-    const chatClass = classifyChat(msg.chatJid, {
-      groupJid,
-      ...(botJid !== undefined ? { botJid } : {}),
-      registered: registeredChats(),
+    // 2. ROUTER (feat/auto-chat-modes): decisão única de admissão, DEPOIS do
+    //    dedupe e do anti-eco. ignore → log info + return, SEM reply.
+    const decision = routeDecision(msg, {
+      mode: store.getMode(),
+      // Gate multi-chat (contrato ciclo 2 preservado): sem BOT_JID o
+      // multi-chat está DESLIGADO — nenhum chat registrado é admitido, EXCETO
+      // o grupo-alvo legado (GROUP_JID, registrado no boot com access 'full') —
+      // na develop o grupo funcionava SEM BOT_JID e isso não muda.
+      chatAccess: (jid) =>
+        multiChat || jid === groupJid ? store.getChatAccess(jid) : undefined,
+      isSelfChat: (jid) => multiChat && isSelfChatAny(jid, [...botJids]),
     });
-    if (chatClass === "desconhecido") {
-      logger?.info({ chatJid: msg.chatJid }, "mensagem descartada: chat não alvo nem registrado");
+    if (decision.action === "ignore") {
+      logger?.info(
+        { chatJid: msg.chatJid, senderJid: msg.senderJid, reason: decision.reason },
+        "mensagem descartada pelo router",
+      );
       return;
     }
 
-    // 3. Papéis. Dono = OWNER_JIDS no grupo/chat registrado OU dono digitando
-    //    no self-chat. chat-only = não-dono em chat registrado (só conversa).
+    // 3. Papéis. Dono = OWNER_JIDS (número OU LID) OU dono digitando no
+    //    self-chat (fromMe sem id no cache de enviados).
     const owner = isOwner(msg.senderJid, ownerJids) || fromMeClass === "self-chat-owner";
-    const chatOnly = chatClass === "chat-registrado" && !owner;
-    if (!owner && chatClass !== "chat-registrado") {
-      // Grupo e self-chat: só o dono (comportamento atual do grupo preservado).
-      logger?.info({ chatJid: msg.chatJid, senderJid: msg.senderJid }, "mensagem descartada: não é o dono");
-      return;
-    }
 
     // 4. Rate limit (janela fixa por minuto, GLOBAL — semântica mantida).
     if (!underRateLimit()) {
@@ -569,7 +656,30 @@ export function startBridge(deps: {
       return;
     }
 
-    if (chatOnly) {
+    if (decision.action === "admin") {
+      // Console do dono (self-chat): fluxo atual — decisões de permissão,
+      // comandos (ctx.isAutoChat = true) e prompt na sessão do console.
+      if (!owner) {
+        logger?.info({ chatJid: msg.chatJid, senderJid: msg.senderJid }, "mensagem descartada: não é o dono");
+        return;
+      }
+      handleOwnerMessage(msg, true);
+      return;
+    }
+
+    // action "prompt": fluxo de prompt na ORIGEM, com gating do grupo
+    // PRESERVADO — em @g.us só mensagem do dono vira prompt (participantes
+    // não-dono = contexto: descartados com log, exatamente como na develop);
+    // o router apenas ADMITE o chat. Em chat individual autorizado, não-dono
+    // segue chat-only (só conversa — nunca comandos nem decisões).
+    if (msg.chatJid.endsWith("@g.us") && !owner) {
+      logger?.info(
+        { chatJid: msg.chatJid, senderJid: msg.senderJid },
+        "mensagem descartada: contexto do grupo (participante não é o dono, não vira prompt)",
+      );
+      return;
+    }
+    if (!owner) {
       // chat-only: SÓ prompt — nunca comandos, nunca decisões; pergunta
       // pendente NÃO captura texto de chat-only.
       if (msg.text.startsWith("/")) {
@@ -589,13 +699,21 @@ export function startBridge(deps: {
       return;
     }
 
-    // 5. Dono (grupo, self-chat ou chat registrado): decisões de permissão
-    //    ANTES de comandos, comandos "/" ao router, resto é prompt.
-    //    - pergunta pendente (hasPending()) → TODO texto (menos "/") é
-    //      resposta potencial: vai a permissions.onOwnerMessage;
-    //    - "/" → commands.handleCommand (ciclo 2); sem router injetado,
-    //      cai no permissions (comportamento MVP preservado);
-    //    - decisão solta (SIM/NÃO/SEMPRE…) → permissions.onOwnerMessage.
+    // Dono (grupo-alvo, self-chat ou chat individual autorizado).
+    handleOwnerMessage(msg, false);
+  }
+
+  /**
+   * Fluxo do dono (decisões de permissão ANTES de comandos, comandos "/" ao
+   * router, resto é prompt):
+   *   - pergunta pendente (hasPending()) → TODO texto (menos "/") é resposta
+   *     potencial: vai a permissions.onOwnerMessage;
+   *   - "/" → commands.handleCommand (ciclo 2; no auto-chat ctx.isAutoChat =
+   *     true — guarda de config /chat * e /admin * do contrato D5); sem
+   *     router injetado, cai no permissions (MVP preservado);
+   *   - decisão solta (SIM/NÃO/SEMPRE…) → permissions.onOwnerMessage.
+   */
+  function handleOwnerMessage(msg: InboundMessage, isAutoChat: boolean): void {
     const isDecision = parseDecision(msg.text) !== null;
     const pending = permissions?.hasPending?.() === true;
     if (permissions && pending && !msg.text.startsWith("/")) {
@@ -607,7 +725,12 @@ export function startBridge(deps: {
       if (commands !== undefined) {
         logger?.info({ chatJid: msg.chatJid, texto: msg.text }, "comando do dono ao router");
         void commands
-          .handleCommand(msg.text, { chatJid: msg.chatJid, senderJid: msg.senderJid, isOwner: owner })
+          .handleCommand(msg.text, {
+            chatJid: msg.chatJid,
+            senderJid: msg.senderJid,
+            isOwner: true,
+            ...(isAutoChat ? { isAutoChat: true } : {}),
+          })
           .then((result) => {
             if (result.reply !== undefined && result.reply !== "") {
               // Resposta do comando volta ao chat DE ORIGEM.

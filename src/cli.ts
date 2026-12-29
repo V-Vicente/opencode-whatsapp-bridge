@@ -73,6 +73,59 @@ async function withStore<T>(fn: (store: BridgeStore) => Promise<T> | T): Promise
   }
 }
 
+// ---- Helpers PUROS dos subcomandos mode/chats (B4, feat/auto-chat-modes) ----
+// Somente leitura no store, EXCETO `mode set` (explícito). Testáveis sem
+// commander — test/cli.test.ts cobre com store real em tmp.
+
+const MODE_LABEL_PT: Record<string, string> = {
+  restricted: "restrito",
+  autonomous: "autônomo",
+};
+
+/** "autonomo"|"restrito" (pt, sem acento) ou canônico → BotMode | null. */
+export function normalizeModeArg(raw: string): "autonomous" | "restricted" | null {
+  const v = raw.trim().toLowerCase();
+  if (v === "autonomo" || v === "autonomous") return "autonomous";
+  if (v === "restrito" || v === "restricted") return "restricted";
+  return null;
+}
+
+/** Espelho do modo global. */
+export function formatMode(store: BridgeStore): string {
+  return `Modo: ${MODE_LABEL_PT[store.getMode()] ?? store.getMode()}`;
+}
+
+/** `mode set <valor>`: única mutação do espelho (explícita). */
+export function setModeFromArg(store: BridgeStore, raw: string): string {
+  const mode = normalizeModeArg(raw);
+  if (mode === null) return "Uso: wa-bridge mode set <autonomo|restrito>";
+  store.setMode(mode);
+  return `Modo alterado: ${MODE_LABEL_PT[mode]}`;
+}
+
+/** Espelho de chats autorizados (nível) + admins. */
+export function formatChats(store: BridgeStore): string {
+  const chats = store.listAuthorizedChats();
+  const ACCESS_LABEL: Record<string, string> = {
+    chat: "conversar",
+    full: "conversar + executar",
+  };
+  const lines: string[] = [];
+  lines.push(
+    chats.length
+      ? `Conversas autorizadas:\n${chats
+          .map(
+            (c) =>
+              `- ${c.chatJid}${c.name ? ` (${c.name})` : ""} — ${ACCESS_LABEL[c.access] ?? c.access}`,
+          )
+          .join("\n")}`
+      : "Nenhuma conversa autorizada.",
+  );
+  const admins = store.listAdmins();
+  lines.push(admins.length ? `Admins:\n${admins.join("\n")}` : "Nenhum admin registrado.");
+  return lines.join("\n");
+}
+
 export function buildCli(): Command {
   const cli = new Command();
   cli.name("wa-bridge").description("Bridge WhatsApp → OpenCode").version("0.1.0");
@@ -105,6 +158,34 @@ export function buildCli(): Command {
       withStore((store) => {
         const removed = store.removeAlwaysRule(undefined, pattern);
         console.log(removed > 0 ? `Removidas ${removed} regra(s).` : "Nenhuma regra casou.");
+      }),
+    );
+
+  const modes = cli.command("mode").description("modo global do bot (espelho do store)");
+  modes
+    .command("show")
+    .description("mostra o modo atual")
+    .action(() =>
+      withStore((store) => {
+        console.log(formatMode(store));
+      }),
+    );
+  modes
+    .command("set")
+    .description("define o modo global (autonomo|restrito) — única mutação do espelho")
+    .argument("<valor>")
+    .action((valor: string) =>
+      withStore((store) => {
+        console.log(setModeFromArg(store, valor));
+      }),
+    );
+
+  cli
+    .command("chats")
+    .description("lista conversas autorizadas (nível) e admins (somente leitura)")
+    .action(() =>
+      withStore((store) => {
+        console.log(formatChats(store));
       }),
     );
 
