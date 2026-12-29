@@ -14,7 +14,7 @@
 import type { Logger } from "pino";
 
 import { parseDecision } from "./decisions.js";
-import { isSelfChat, isSelfChatAny, type Config } from "./config.js";
+import { RESPONSE_MARKER, isSelfChat, isSelfChatAny, withResponseMarker, type Config } from "./config.js";
 import { routeDecision } from "./router.js";
 import type { BridgeStore } from "./store.js";
 import { SentIds, classifyFromMe as classifyFromMeSentIds, type FromMeClass as SentFromMeClass } from "./sent-ids.js";
@@ -340,10 +340,17 @@ export function startBridge(deps: {
    * antigo sem retorno → nada a gravar (fallback chatJid==self-chat).
    */
   async function sendTo(chatJid: string, text: string): Promise<void> {
-    const result: SendResult | void = await adapter.sendMessage(chatJid, text);
+    // Ponto único do prefixo anti-eco: toda saída do bridge leva o marcador.
+    const marked = withResponseMarker(text);
+    const result: SendResult | void = await adapter.sendMessage(chatJid, marked);
+    // Fallback por texto: grava SEMPRE (mesmo sem id no retorno do adapter).
+    // Grava o texto marcado e o corpo original: cobre eco com prefixo
+    // alterado/atribuição errada mas texto idêntico ao enviado.
+    sentIdsCache.recordText(marked);
+    if (marked !== text) sentIdsCache.recordText(text);
     if (result && typeof result === "object") {
       for (const id of result.ids ?? (result.id !== undefined ? [result.id] : [])) {
-        sentIds?.record(id);
+        sentIdsCache.record(id);
       }
     }
   }
@@ -523,6 +530,7 @@ export function startBridge(deps: {
       fromMe: true,
       chatJid: msg.chatJid,
       id: msg.id,
+      text: msg.text,
       botJids: [...botJids],
       sentIds: cache,
     });
@@ -556,9 +564,17 @@ export function startBridge(deps: {
       return;
     }
 
-    // 1. Anti-eco (ciclo 2): eco do próprio bot é descartado em QUALQUER chat;
-    //    no self-chat, fromMe SEM id no cache de enviados é o DONO digitando
-    //    ("message yourself") — segue como dono.
+    // 1. Anti-eco por prefixo (camada extra, vale para fromMe true/false):
+    //    qualquer mensagem cujo texto começa com o marcador das respostas da
+    //    bridge é eco e nunca vira prompt/comando.
+    if (msg.text.startsWith(RESPONSE_MARKER)) {
+      logger?.info({ chatJid: msg.chatJid, id: msg.id }, "mensagem descartada: eco (prefixo Padmé)");
+      return;
+    }
+
+    // 1b. Anti-eco (ciclo 2): eco do próprio bot é descartado em QUALQUER chat;
+    //     no self-chat, fromMe SEM id no cache de enviados é o DONO digitando
+    //     ("message yourself") — segue como dono.
     const fromMeClass = classifyFromMeMessage(msg, sentIdsCache);
     if (fromMeClass === "eco") {
       logger?.info({ chatJid: msg.chatJid, id: msg.id }, "mensagem descartada: eco (fromMe)");

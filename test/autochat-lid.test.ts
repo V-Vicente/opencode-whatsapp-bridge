@@ -63,7 +63,7 @@ function msg(overrides: Partial<InboundMessage>): InboundMessage {
 
 type SessionMe = { id?: string; lid?: string };
 
-function makeAdapter(opts: { sessionMe?: SessionMe | null } = {}) {
+function makeAdapter(opts: { sessionMe?: SessionMe | null; sendResult?: { id?: string; ids?: string[] } } = {}) {
   const sent: Array<{ chatJid: string; text: string }> = [];
   let handler: ((m: InboundMessage) => void) | null = null;
   const adapter: ChannelAdapter & { getSessionMe?: () => Promise<SessionMe> } = {
@@ -71,6 +71,7 @@ function makeAdapter(opts: { sessionMe?: SessionMe | null } = {}) {
     stop: vi.fn(async () => {}),
     sendMessage: vi.fn(async (chatJid: string, text: string) => {
       sent.push({ chatJid, text });
+      return opts.sendResult;
     }),
     onMessage(cb: (m: InboundMessage) => void) {
       handler = cb;
@@ -185,6 +186,55 @@ describe("auto-chat do bot casa @lid e @c.us (fix E2E G2)", () => {
     await new Promise((r) => setTimeout(r, 40));
     expect(oc.prompts).toHaveLength(0);
     expect(sent).toHaveLength(0);
+  });
+
+  it("regressão loop de eco: resposta no self-chat volta com id serializado do webhook (true_<chat>_<keyId>) e é descartada", async () => {
+    const sentIds = new SentIds();
+    // SendText NOWEB devolve key.id cru (3EB0...); webhook devolve true_<chat>_3EB0...
+    const { feed, oc, sent } = boot({ sendResult: { id: "3EB0RESP123" } }, sentIds);
+    feed(msg({ chatJid: SELF_LID, senderJid: SELF_LID, id: "true_3187419385937@lid_OWNER1", text: "oi bot" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1), { timeout: 2000 });
+    oc.resolvePrompt("resposta da bridge");
+    await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 2000 });
+    expect(sent[0]).toEqual({ chatJid: SELF_LID, text: "*Padmé :*\n\nresposta da bridge" });
+
+    // Webhook devolve o eco da própria resposta (id serializado, formato diferente do cache)
+    feed(
+      msg({
+        chatJid: SELF_LID,
+        senderJid: SELF_LID,
+        fromMe: true,
+        id: "true_3187419385937@lid_3EB0RESP123",
+        text: "resposta da bridge",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(oc.prompts).toHaveLength(1); // NUNCA vira novo prompt
+    expect(sent).toHaveLength(1); // NUNCA responde de novo
+
+    // Dono digitando mensagem nova continua funcionando
+    feed(msg({ chatJid: SELF_LID, senderJid: SELF_LID, id: "true_3187419385937@lid_OWNER2", text: "mensagem nova do dono" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(2), { timeout: 2000 });
+    expect(oc.prompts[1]?.text).toBe("mensagem nova do dono");
+  });
+
+  it("fallback de segurança: sem id no retorno do sendText, eco com texto idêntico ainda é descartado", async () => {
+    const sentIds = new SentIds();
+    const { feed, oc, sent } = boot({ sendResult: undefined }, sentIds);
+    feed(msg({ chatJid: SELF_LID, senderJid: SELF_LID, id: "OWNER-FALLBACK", text: "pergunta" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1), { timeout: 2000 });
+    oc.resolvePrompt("resposta sem id");
+    await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 2000 });
+
+    // adapter não devolveu id; webhook traz id desconhecido mas texto idêntico
+    feed(msg({ chatJid: SELF_LID, senderJid: SELF_LID, fromMe: true, id: "formato-desconhecido", text: "resposta sem id" }));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(oc.prompts).toHaveLength(1);
+    expect(sent).toHaveLength(1);
+
+    // texto diferente do dono continua entrando
+    feed(msg({ chatJid: SELF_LID, senderJid: SELF_LID, id: "OWNER-NOVO", text: "outra coisa" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(2), { timeout: 2000 });
   });
 
   it("getSessionMe AUSENTE: degrada para BOT_JID do env — @c.us funciona; @lid NÃO casa (comportamento degradado, documentado)", async () => {

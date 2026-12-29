@@ -160,7 +160,7 @@ describe("startBridge — caminho crítico", () => {
 
     oc.resolvePrompt("aqui estão");
     await vi.waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent[0]).toEqual({ chatJid: "1203630@g.us", text: "aqui estão" });
+    expect(sent[0]).toEqual({ chatJid: "1203630@g.us", text: "*Padmé :*\n\naqui estão" });
   });
 
   it("reaproveita sessão do store (cria só uma vez)", async () => {
@@ -228,6 +228,48 @@ describe("startBridge — caminho crítico", () => {
     expect(sent).toHaveLength(0);
   });
 
+  it("anti-eco por prefixo: inbound começando com *Padmé :* é descartado mesmo com fromMe=false", async () => {
+    const cfg = makeConfig();
+    const store = makeStore();
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const logger = makeFakeLogger();
+
+    startBridge({ config: cfg, store, adapter, opencode: oc.opencode, logger });
+    feed(msg({ fromMe: false, id: "eco-prefixo", text: "*Padmé :*\n\nresposta que voltou" }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(oc.prompts).toHaveLength(0);
+    expect(sent).toHaveLength(0);
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ chatJid: cfg.groupJid, id: "eco-prefixo" }),
+      "mensagem descartada: eco (prefixo Padmé)",
+    );
+
+    // Mensagem sem o marcador segue o fluxo normal (vira prompt)
+    feed(msg({ fromMe: false, id: "normal-1", text: "mensagem normal do dono" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(oc.prompts[0]?.text).toBe("mensagem normal do dono");
+  });
+
+  it("resposta enviada pela bridge sai prefixada com *Padmé :*", async () => {
+    const cfg = makeConfig();
+    const store = makeStore();
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+
+    startBridge({ config: cfg, store, adapter, opencode: oc.opencode });
+    feed(msg({ id: "p-prefixo", text: "pergunta" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    oc.resolvePrompt("resposta do OpenCode");
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+
+    expect(sent[0]).toEqual({
+      chatJid: cfg.groupJid,
+      text: "*Padmé :*\n\nresposta do OpenCode",
+    });
+  });
+
   it("chat diferente do GROUP_JID é ignorado", async () => {
     const cfg = makeConfig();
     const store = makeStore();
@@ -279,7 +321,7 @@ describe("startBridge — caminho crítico", () => {
     feed(msg({ text: "quebra" }));
 
     await vi.waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent[0]).toEqual({ chatJid: "1203630@g.us", text: "Error: failed to reach OpenCode." });
+    expect(sent[0]).toEqual({ chatJid: "1203630@g.us", text: "*Padmé :*\n\nError: failed to reach OpenCode." });
     expect(logger.error).toHaveBeenCalled();
   });
 
@@ -297,7 +339,7 @@ describe("startBridge — caminho crítico", () => {
     feed(msg({ text: "x" }));
 
     await vi.waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent[0]?.text).toBe("Error: failed to reach OpenCode.");
+    expect(sent[0]?.text).toBe("*Padmé :*\n\nError: failed to reach OpenCode.");
   });
 
   it("resposta vazia (sem parts text) envia fallback ao grupo (não mais silêncio)", async () => {
@@ -314,7 +356,7 @@ describe("startBridge — caminho crítico", () => {
     await vi.waitFor(() => expect(sent).toHaveLength(1));
 
     expect(sent[0]?.text).toBe(
-      "OpenCode respondeu sem conteúdo de texto — verifique os logs do bridge.",
+      "*Padmé :*\n\nOpenCode respondeu sem conteúdo de texto — verifique os logs do bridge.",
     );
     expect(logger.warn).toHaveBeenCalledWith(
       expect.objectContaining({ sessionID: "sess-1" }),
@@ -336,9 +378,9 @@ describe("startBridge — caminho crítico", () => {
 
     // respostas "ok" das 2 primeiras + exatamente 1 aviso de rate limit
     await vi.waitFor(() => expect(sent).toHaveLength(3));
-    const rateLimitMsgs = sent.filter((s) => s.text.startsWith("Rate limit"));
+    const rateLimitMsgs = sent.filter((s) => s.text.includes("Rate limit"));
     expect(rateLimitMsgs).toHaveLength(1);
-    expect(sent.filter((s) => s.text === "ok")).toHaveLength(2);
+    expect(sent.filter((s) => s.text === "*Padmé :*\n\nok")).toHaveLength(2);
   });
 
   it("texto iniciando com / do dono não vira prompt e vai para permissions.onOwnerMessage", async () => {
@@ -570,7 +612,7 @@ describe("dedupe WAHA (message + message.any entregam o mesmo payload)", () => {
     expect(oc.prompts).toHaveLength(1); // não duplicou
     oc.resolvePrompt("pronto");
     await new Promise((r) => setTimeout(r, 30));
-    expect(sent.filter((s) => s.text === "pronto")).toHaveLength(1); // resposta única
+    expect(sent.filter((s) => s.text === "*Padmé :*\n\npronto")).toHaveLength(1); // resposta única
   });
 
   it("payload DIFERENTE com mesmo id → processado", async () => {
@@ -655,10 +697,10 @@ describe("roteamento multi-chat (startBridge)", () => {
     await vi.waitFor(() => expect(replies).toEqual(["/status"]));
     await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
     expect(oc.prompts[0]?.text).toBe("listar arquivos");
-    await vi.waitFor(() => expect(sent.some((s) => s.chatJid === SELF_CHAT_JID && s.text === "status: ok")).toBe(true));
+    await vi.waitFor(() => expect(sent.some((s) => s.chatJid === SELF_CHAT_JID && s.text === "*Padmé :*\n\nstatus: ok")).toBe(true));
     // resposta do prompt volta ao SELF-CHAT (chat de origem), não ao grupo
     oc.resolvePrompt("resp self");
-    await vi.waitFor(() => expect(sent.some((s) => s.chatJid === SELF_CHAT_JID && s.text === "resp self")).toBe(true));
+    await vi.waitFor(() => expect(sent.some((s) => s.chatJid === SELF_CHAT_JID && s.text === "*Padmé :*\n\nresp self")).toBe(true));
   });
 
   it("eco no self-chat (fromMe + id no cache de enviados) é descartado", async () => {
@@ -919,7 +961,7 @@ describe("startBridge — mídia (A4/A5)", () => {
     expect(oc.prompts[0]!.opts?.timeoutMs).toBe(cfg.promptMediaTimeoutMs);
     oc.resolvePrompt("vi a imagem");
     await flush();
-    expect(sent.some((m) => m.text === "vi a imagem")).toBe(true);
+    expect(sent.some((m) => m.text === "*Padmé :*\n\nvi a imagem")).toBe(true);
     // A6: cleanup com arquivo + (sem frames) após o ciclo.
     expect(media.cleanup).toHaveBeenCalledWith(["/tmp/media-fake/media-123e4567-e89b-42d3-a456-426614174000.png"]);
   });
@@ -1075,7 +1117,7 @@ describe("reloadSession (startBridge — /reload)", () => {
 
     // prompt 1 termina → o job de reload roda em seguida (na cadeia da fila)
     oc.resolvePrompt("resp 1");
-    await vi.waitFor(() => expect(sent.some((s) => s.text === "resp 1")).toBe(true));
+    await vi.waitFor(() => expect(sent.some((s) => s.text === "*Padmé :*\n\nresp 1")).toBe(true));
     const reply = await reloadPromise;
     expect(reply).toBe("🔄 Sessão recarregada — próximo prompt abre contexto novo");
     expect(store.getSession(cfg.groupJid)).toBeNull();
@@ -1085,7 +1127,7 @@ describe("reloadSession (startBridge — /reload)", () => {
     await vi.waitFor(() => expect(oc.created).toHaveLength(2));
     expect(oc.prompts[1]?.sessionID).toBe("sess-2");
     oc.resolvePrompt("resp 2");
-    await vi.waitFor(() => expect(sent.some((s) => s.text === "resp 2")).toBe(true));
+    await vi.waitFor(() => expect(sent.some((s) => s.text === "*Padmé :*\n\nresp 2")).toBe(true));
   });
 
   it("sem sessão para o chat: mensagem de 'nenhuma sessão ativa'", async () => {

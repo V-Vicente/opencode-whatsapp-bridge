@@ -83,6 +83,19 @@ export class ConfigError extends Error {
 const PLACEHOLDER_GROUP_JID = "REPLACE_WITH_GROUP_JID@g.us";
 const DEFAULT_GROUP_NAME = "IA";
 
+/**
+ * Marcador literal de resposta da bridge (anti-eco por prefixo). Toda saída
+ * do bridge recebe este prefixo; no inbound, mensagem que começa com ele é
+ * descartada como eco ANTES de qualquer roteamento.
+ */
+export const RESPONSE_MARKER = "*Padmé :*";
+
+/** Aplica o marcador uma única vez (idempotente), com linha em branco após ele. */
+export function withResponseMarker(text: string): string {
+  if (text === "" || text.startsWith(RESPONSE_MARKER)) return text;
+  return `${RESPONSE_MARKER}\n\n${text}`;
+}
+
 function required(env: Record<string, string | undefined>, name: string): string {
   const value = env[name]?.trim();
   if (!value) {

@@ -427,10 +427,13 @@ export class WahaClient {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ session: this.config.wahaSession, chatId: chatJid, text }),
-    })) as { id?: unknown; data?: { id?: unknown } };
+    })) as { id?: unknown; data?: { id?: unknown }; key?: { id?: unknown } };
     const id =
       (typeof json.id === "string" && json.id) ||
       (typeof json.data?.id === "string" && json.data.id) ||
+      // NOWEB (Baileys): sendText devolve o WAMessage cru com o id em key.id
+      // (sem top-level `id`) — sem isto nenhum id era gravado no SentIds.
+      (typeof json.key?.id === "string" && json.key.id) ||
       "";
     return id !== "" ? { id } : {};
   }

@@ -140,7 +140,7 @@ describe("B3.1 regressão legado (comportamento da develop na branch integrada)"
     expect(oc.created[0]?.permissionAction).toBe("ask"); // PERMISSION_MODE governa (legado)
     oc.resolvePrompt("aqui estão");
     await vi.waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent[0]).toEqual({ chatJid: GROUP_JID, text: "aqui estão" });
+    expect(sent[0]).toEqual({ chatJid: GROUP_JID, text: "*Padmé :*\n\naqui estão" });
   });
 
   it("participante NÃO-dono no grupo NÃO vira prompt (contexto — descartado)", async () => {
@@ -161,7 +161,7 @@ describe("B3.1 regressão legado (comportamento da develop na branch integrada)"
     expect(oc.created[0]?.permissionAction).toBe("ask"); // fluxo 'full' = PERMISSION_MODE
     oc.resolvePrompt("resp");
     await vi.waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent[0]).toEqual({ chatJid: chat, text: "resp" }); // resposta na origem
+    expect(sent[0]).toEqual({ chatJid: chat, text: "*Padmé :*\n\nresp" }); // resposta na origem
   });
 
   it("self-chat do dono continua sendo o CONSOLE (comando responde; texto vira prompt)", async () => {

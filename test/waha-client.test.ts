@@ -239,6 +239,17 @@ describe("sendText e sessionStatus", () => {
     });
   });
 
+  it("sendText extrai id de key.id (WAMessage cru do NOWEB/Baileys)", async () => {
+    const { impl } = fetchMock([
+      (url) =>
+        url.includes("/api/sendText")
+          ? jsonResponse({ key: { id: "3EB0KEYID", remoteJid: "1203630@g.us", fromMe: true } })
+          : undefined,
+    ]);
+    const client = new WahaClient(makeConfig(), { fetchImpl: impl });
+    await expect(client.sendText("1203630@g.us", "olá")).resolves.toEqual({ id: "3EB0KEYID" });
+  });
+
   it("sendText com erro HTTP lança WahaError com status", async () => {
     const { impl } = fetchMock([() => new Response("err", { status: 500 })]);
     const client = new WahaClient(makeConfig(), { fetchImpl: impl });
