@@ -33,6 +33,13 @@ describe("routeDecision — auto-chat", () => {
       .toEqual({ action: "admin" });
   });
 
+  it("self-chat (variante @lid) em modo restrito também → admin (auto-chat casa por user-part)", () => {
+    // Spike B0: self-chat chega tanto como @c.us quanto @lid com o MESMO
+    // user-part — isSelfChat (config.ts) casa por user-part nos dois modos.
+    expect(routeDecision({ chatJid: "559900000000@lid" }, deps({ mode: "restricted" })))
+      .toEqual({ action: "admin" });
+  });
+
   it("auto-chat vence broadcast: chatJid do bot nunca cai em ignore", () => {
     // se isSelfChat casar, admin mesmo se o jid pareça broadcast (ordem dos checks)
     expect(routeDecision({ chatJid: "559900000000@broadcast" }, deps({ mode: "autonomous" })))
@@ -58,6 +65,15 @@ describe("routeDecision — broadcast/status/newsletter", () => {
   it("@newsletter em ambos os modos → ignore broadcast/status", () => {
     for (const mode of ["restricted", "autonomous"] as const) {
       expect(routeDecision({ chatJid: "12345@newsletter" }, deps({ mode })))
+        .toEqual({ action: "ignore", reason: "broadcast/status" });
+    }
+  });
+});
+
+describe("routeDecision — @meta.ai (spike B0)", () => {
+  it("@meta.ai em ambos os modos → ignore broadcast/status", () => {
+    for (const mode of ["restricted", "autonomous"] as const) {
+      expect(routeDecision({ chatJid: "5511999@s.whatsapp.net@meta.ai" }, deps({ mode })))
         .toEqual({ action: "ignore", reason: "broadcast/status" });
     }
   });

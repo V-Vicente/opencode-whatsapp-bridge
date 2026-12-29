@@ -16,10 +16,9 @@
 // test/router.test.ts; a tolerância LID/JID fica a cargo do comando
 // /chat allow na hora do registro, não do roteador).
 
-/** Nível de acesso por conversa (types.ts no merge — ver contrato). */
-export type ChatAccess = "chat" | "full";
-/** Modo global do bot (types.ts no merge — ver contrato). */
-export type BotMode = "restricted" | "autonomous";
+// Tipos compartilhados: types.ts é a FONTE (contrato contracts-auto-chat.md —
+// NÃO redefinir aqui; divergência entre A/B/C consolidada na integração).
+import type { BotMode, ChatAccess } from "./types.js";
 
 export type RouteDecision =
   | { action: "admin" }                          // auto-chat (console + comandos)
@@ -29,9 +28,18 @@ export type RouteDecision =
 const IGNORE_UNAUTHORIZED = "nao-autorizada";
 const IGNORE_BROADCAST = "broadcast/status";
 
-/** broadcast/status/newsletter → nunca roteia (ambos os modos). */
+/**
+ * broadcast/status/newsletter → nunca roteia (ambos os modos).
+ * `@meta.ai` (spike B0, Dev A): contas do WhatsApp AI — mensagens delas (e
+ * menções a elas) não são conversas do dono; rotear seria injetar ruído
+ * externo no agente. Coberto na matriz (test/router.test.ts).
+ */
 function isBroadcastOrStatus(chatJid: string): boolean {
-  return chatJid.endsWith("@broadcast") || chatJid.endsWith("@newsletter");
+  return (
+    chatJid.endsWith("@broadcast") ||
+    chatJid.endsWith("@newsletter") ||
+    chatJid.endsWith("@meta.ai")
+  );
 }
 
 function isGroup(chatJid: string): boolean {

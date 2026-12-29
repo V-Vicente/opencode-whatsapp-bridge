@@ -9,6 +9,9 @@
 // domínio); número puro de owner/chat vira `<num>@s.whatsapp.net`.
 import type { BridgeStore } from "./store.js";
 import type { Config } from "./config.js";
+// Tipos compartilhados: types.ts é a FONTE (contrato contracts-auto-chat.md —
+// divergência dos tipos locais do Dev B consolidada na integração).
+import type { BotMode, ChatAccess } from "./types.js";
 
 export type CommandContext = {
   chatJid: string;
@@ -17,10 +20,6 @@ export type CommandContext = {
   /** true quando chatJid === self-chat (BOT_JID). Ausente/false = fora do auto-chat. */
   isAutoChat?: boolean;
 };
-
-// TODO: mover p/ types.ts na integração (contratos-auto-chat.md; Dev A cria lá).
-export type ChatAccess = "chat" | "full";
-export type BotMode = "restricted" | "autonomous";
 
 /**
  * Tipo LOCAL de injeção: só os métodos de store que os comandos do auto-chat
