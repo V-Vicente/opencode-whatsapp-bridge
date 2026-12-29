@@ -681,6 +681,9 @@ export async function main(opts: {
   const reloadHook: { fn?: (chatJid: string) => Promise<string> } = {};
   const commands = new AdminCommands({
     store,
+    // Store dos modos do auto-chat (/chat *, /mode *, /admin *): o próprio
+    // BridgeStore implementa ModesStore (feat/auto-chat-modes).
+    modes: store,
     waha: { listChats: () => client.listChats() },
     config,
     reloadSession: (chatJid) => {
