@@ -214,8 +214,10 @@ describe("BridgeStore modos/acesso/auditoria (auto-chat-modes)", () => {
 
   it("migração em DB legado (chats sem coluna access) preserva chats registrados e dados", () => {
     store.close();
-    // Cria DB com schema ANTIGO (sem access, sem bot_config/config_audit).
-    const legacy = new Database(path.join(dir, "bridge.sqlite3"));
+    // Cria DB com schema ANTIGO (sem access, sem bot_config/config_audit)
+    // em arquivo NOVO (o do beforeEach já tem o schema atual).
+    const legacyPath = path.join(dir, "legacy.sqlite3");
+    const legacy = new Database(legacyPath);
     legacy.exec(`
       CREATE TABLE always_rules (tool TEXT NOT NULL, pattern TEXT NOT NULL, PRIMARY KEY (tool, pattern));
       CREATE TABLE sessions (chat_jid TEXT PRIMARY KEY, session_id TEXT NOT NULL, updated_at INTEGER NOT NULL);
@@ -228,7 +230,7 @@ describe("BridgeStore modos/acesso/auditoria (auto-chat-modes)", () => {
     `);
     legacy.close();
 
-    const migrated = new BridgeStore(path.join(dir, "bridge.sqlite3"));
+    const migrated = new BridgeStore(legacyPath);
     expect(migrated.listChats()).toEqual([
       { chatJid: "5511999@s.whatsapp.net", kind: "chat", name: "Amigo" },
       { chatJid: "grupo@g.us", kind: "group", name: "Turma" },
