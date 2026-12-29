@@ -259,10 +259,15 @@ describe("BridgeStore modos/acesso/auditoria (auto-chat-modes)", () => {
     reopened.close();
   });
 
-  it("getChatAccess: undefined para chat não registrado; default 'chat' ao registrar", () => {
+  it("getChatAccess: undefined para chat não registrado; /add-chat legado registra com 'full'", () => {
     expect(store.getChatAccess("5555@s.whatsapp.net")).toBeUndefined();
     store.addChat("5555@s.whatsapp.net", "Alguém");
-    expect(store.getChatAccess("5555@s.whatsapp.net")).toBe("chat");
+    // Comando LEGADO (/add-chat, ciclo 2) preserva o comportamento atual:
+    // dono conversa livre + PERMISSION_MODE = fluxo 'full'.
+    expect(store.getChatAccess("5555@s.whatsapp.net")).toBe("full");
+    // setChatAccess (novo path, /chat allow) cria com o nível escolhido.
+    store.setChatAccess("6666@s.whatsapp.net", "chat");
+    expect(store.getChatAccess("6666@s.whatsapp.net")).toBe("chat");
   });
 
   it("setChatAccess: em chat registrado altera só o access, preserva kind/name", () => {
@@ -303,12 +308,13 @@ describe("BridgeStore modos/acesso/auditoria (auto-chat-modes)", () => {
   });
 
   it("listAuthorizedChats lista chats registrados com kind, name e access", () => {
-    store.addChat("5555@s.whatsapp.net", "Alguém");
+    store.addChat("5555@s.whatsapp.net", "Alguém"); // legado (/add-chat) → full
     store.addGroup("grupo@g.us", "Turma");
-    store.setChatAccess("grupo@g.us", "full");
+    store.setChatAccess("6666@s.whatsapp.net", "chat"); // novo (/chat allow) → chat
     expect(store.listAuthorizedChats()).toEqual([
-      { chatJid: "5555@s.whatsapp.net", kind: "chat", name: "Alguém", access: "chat" },
+      { chatJid: "5555@s.whatsapp.net", kind: "chat", name: "Alguém", access: "full" },
       { chatJid: "grupo@g.us", kind: "group", name: "Turma", access: "full" },
+      { chatJid: "6666@s.whatsapp.net", kind: "chat", access: "chat" },
     ]);
   });
 

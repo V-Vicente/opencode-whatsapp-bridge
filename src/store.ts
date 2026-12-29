@@ -145,10 +145,17 @@ export class BridgeStore {
     this.upsertChat(chatJid, "group", name);
   }
 
+  /**
+   * access default 'full' (decisão da integração): /add-chat e /add-group são
+   * os comandos LEGADOS do ciclo 2 — comportamento atual = dono conversa
+   * livre + PERMISSION_MODE (fluxo 'full'). Nível 'chat' (deny fixo nas
+   * permissões) fica para autorizações NOVAS via /chat allow. Em conflito,
+   * access existente é PRESERVADO (upsert só de kind/name).
+   */
   private upsertChat(chatJid: string, kind: ChatKind, name: string | undefined): void {
     this.db
       .prepare(
-        `INSERT INTO chats (chat_jid, kind, name) VALUES (?, ?, ?)
+        `INSERT INTO chats (chat_jid, kind, name, access) VALUES (?, ?, ?, 'full')
          ON CONFLICT(chat_jid) DO UPDATE SET kind = excluded.kind, name = excluded.name`,
       )
       .run(chatJid, kind, name ?? null);

@@ -747,9 +747,10 @@ describe("roteamento multi-chat (startBridge)", () => {
     expect(oc.prompts).toHaveLength(0);
     expect(oc.created).toHaveLength(0);
     expect(sent).toHaveLength(0);
+    // Router do auto-chat: grupo não registrado → ignore (log único com reason).
     expect(logger.info).toHaveBeenCalledWith(
-      expect.objectContaining({ chatJid: "99999@g.us" }),
-      "mensagem descartada: chat não alvo nem registrado",
+      expect.objectContaining({ chatJid: "99999@g.us", reason: "nao-autorizada" }),
+      "mensagem descartada pelo router",
     );
   });
 
@@ -805,9 +806,10 @@ describe("integração do wiring (AdminCommands real + SentIds)", () => {
 
     await vi.waitFor(() => expect(sent.some((m) => m.chatJid === SELF_CHAT_JID)).toBe(true));
     const reply = sent.find((m) => m.chatJid === SELF_CHAT_JID);
-    // AdminCommands REAL respondeu /chats (store vazio) — o wiring entregou
-    // a resposta ao chat de origem (self-chat).
-    expect(reply?.text).toContain("Nenhum chat registrado");
+    // AdminCommands REAL respondeu /chats — o wiring entregou a resposta ao
+    // chat de origem (self-chat). O grupo-alvo legado aparece registrado
+    // (boot do auto-chat registra GROUP_JID com access 'full').
+    expect(reply?.text).toContain("1203630@g.us (IA) [group]");
     expect(oc.prompts).toHaveLength(0); // comando não vira prompt
   });
 
