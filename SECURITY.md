@@ -24,6 +24,25 @@ WAHA ──webhook──▶ Bridge ◀──SSE/HTTP── opencode serve
 
 Apenas **donos** (store, `OWNER_JIDS` inicial + `/add-owner`). Mensagens de não-donos nunca viram prompt nem decisão — vão só para o buffer de contexto.
 
+## Threat model — autonomous mode
+
+O modo `autonomo` muda a superfície de forma estrutural: **o agente passa a responder QUALQUER contato que mande mensagem individual** — engenharia social via WhatsApp chega direto ao agente.
+
+| Superfície nova | Risco | Mitigação |
+|---|---|---|
+| Qualquer contato no modo `autonomo` | Engenharia social: um desconhecido tenta convencer o agente a executar algo | **Modo `restrito` é o default.** Se ligar `autonomo`, contatos desconhecidos entram com nível `conversar` — a sessão nasce com `permissionAction: "deny"` e nenhuma pergunta de permissão chega ao WhatsApp. Só contatos que VOCÊ promoveu a `completo` executam. |
+| Nível de chat trocado para `completo` | Sessão reusada continua com o ruleset antigo | Trocar nível exige `/reload` — sessão nova é criada já com o nível atual; sessão reusada é imune à mudança (por isso o `/reload` é obrigatório). |
+| Comandos de configuração (`/chat *`, `/mode *`, `/admin *`) | Non-owner tentando reconfigurar o bot | Comandos de config: **dono no auto-chat** (self-chat) ou admins da lista `admin_contacts` (default vazia) usando `/chat *`/`/mode *` do próprio chat. `/admin *` é **exclusivo do dono no auto-chat**. Toda mutação grava em `config_audit` com o `actor_jid` real. |
+| Grupo no modo `autonomo` | Grupo virando prompt de não-dono (alguém injeta comandos via grupo) | **Grupo nunca entra no modo autônomo sem registro explícito** (`/add-group`). Sem registro, é ignorado. |
+| `status@broadcast`, `@broadcast`, `@newsletter`, `@meta.ai` | Conteúdo não-solicitado virando prompt | Sempre ignorados, em qualquer modo. |
+| Chat não autorizado no modo `restrito` | Resposta acidental a desconhecido | Ignorado silenciosamente (log, sem reply). |
+
+**Recomendações:**
+1. Rode o modo **`restrito` como default**; ligue `autonomo` só quando o ganho justificar a superfície.
+2. Desconhecidos ficam no nível **`conversar`**. Promova a `completo` apenas quem você confia — e lembre do `/reload`.
+3. Mantenha a lista de admins **vazia** a menos que precise dela; todo mundo na lista pode reconfigurar chats do próprio número.
+4. Audite mudanças com `config_audit` (actor, ação, detalhe) — comandos de config nunca são anônimos.
+
 ## Ressalvas duras
 
 1. **`PERMISSION_MODE=allow` desliga TODA aprovação humana.** O agente executa sem perguntar. Nunca use em máquina com dados que você não pode perder.
