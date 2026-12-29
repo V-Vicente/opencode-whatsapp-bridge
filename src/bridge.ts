@@ -14,7 +14,7 @@
 import type { Logger } from "pino";
 
 import { parseDecision } from "./decisions.js";
-import { isSelfChat, type Config } from "./config.js";
+import { isSelfChat, isSelfChatAny, type Config } from "./config.js";
 import { routeDecision } from "./router.js";
 import type { BridgeStore } from "./store.js";
 import { SentIds, classifyFromMe as classifyFromMeSentIds, type FromMeClass as SentFromMeClass } from "./sent-ids.js";
@@ -78,6 +78,13 @@ export interface ChannelAdapter {
   /** Chunking é responsabilidade do adapter; retorno com ids é opcional. */
   sendMessage(chatJid: string, text: string): Promise<SendResult | void>;
   onMessage(cb: (msg: InboundMessage) => void): void;
+  /**
+   * Opcional: identidade da sessão WAHA (GET /api/{session}/me → {id, lid}).
+   * O bridge usa para reconhecer o auto-chat em TODAS as formas do JID do
+   * bot (@c.us E @lid, fix E2E G2). Ausente/falhando = degrada para o
+   * BOT_JID do env (self-chat @lid não casa — documentado em teste).
+   */
+  getSessionMe?(): Promise<{ id?: string; lid?: string }>;
 }
 
 /** Módulo de permissões (implementado por permissions.ts, B4). */
@@ -263,6 +270,42 @@ export function startBridge(deps: {
   // DESLIGADO = comportamento atual (só o grupo "IA").
   const botJid: string | undefined = (config as Partial<Record<"botJid", string>>).botJid;
   const multiChat = botJid !== undefined && botJid !== "";
+
+  // Conjunto de JIDs do bot por USER-PART (fix E2E G2): BOT_JID do env +
+  // user-part de me.id e me.lid da sessão WAHA. O auto-chat real chega como
+  // @lid com número DIFERENTE do @c.us — casar só BOT_JID descartava TODA
+  // mensagem do dono como "eco (fromMe)" antes do router.
+  const botJids = new Set<string>();
+  if (multiChat && botJid) botJids.add(botJid);
+  let meResolved = false;
+  let meWarned = false;
+  async function resolveBotJids(): Promise<void> {
+    if (!multiChat || meResolved) return;
+    const getMe = adapter.getSessionMe;
+    if (getMe === undefined) return;
+    try {
+      const me = await getMe.call(adapter);
+      for (const jid of [me?.id, me?.lid]) {
+        const user = typeof jid === "string" ? jid.split("@")[0] : "";
+        if (user) botJids.add(user);
+      }
+      meResolved = true;
+      logger?.info(
+        { botJids: [...botJids] },
+        "self-chat do bot resolvido via me da sessão WAHA (c.us + lid)",
+      );
+    } catch (err) {
+      // Degradação graciosa: segue com o BOT_JID do env; retry na 1ª inbound.
+      if (!meWarned) {
+        meWarned = true;
+        logger?.warn(
+          { err },
+          "falha ao resolver me da sessão WAHA — self-chat casa só o BOT_JID do env (auto-chat @lid pode não casar; nova tentativa na próxima mensagem)",
+        );
+      }
+    }
+  }
+  void resolveBotJids();
   // store.listChats() já existe (ciclo 2, commit "store de owners e chats"),
   // mas a leitura continua defensiva para não acoplar o bridge ao store novo
   // em ambientes com store antigo.
@@ -472,23 +515,36 @@ export function startBridge(deps: {
    */
   function classifyFromMeMessage(
     msg: InboundMessage,
-    botJid: string | undefined,
     cache: SentIds,
   ): "eco" | "self-chat-owner" | null {
     if (!msg.fromMe) return null;
-    if (botJid === undefined || botJid === "") return "eco"; // multi-chat desligado: anti-eco atual
+    if (!multiChat) return "eco"; // multi-chat desligado: anti-eco atual
     const cls: SentFromMeClass = classifyFromMeSentIds({
       fromMe: true,
       chatJid: msg.chatJid,
       id: msg.id,
-      botJid,
+      botJids: [...botJids],
       sentIds: cache,
     });
+    // AUTO-CHAT NUNCA É ECO (fix E2E G2): self-chat (qualquer forma do JID
+    // do bot) com fromMe é o DONO digitando; degradação: se o me ainda não
+    // resolveu, o anti-eco legado devolve "eco" e a msg é descartada.
     return cls === "self-chat-owner" ? "self-chat-owner" : "eco";
   }
 
-  function handleMessage(msg: InboundMessage): void {
-    // 0. Dedupe: WAHA re-entrega o mesmo payload em `message` E `message.any`.
+  function handleMessage(msg: InboundMessage, retryAfterResolve = false): void {
+    // 0. Resolução do me pendente (boot com WAHA offline): tenta DE NOVO e
+    // re-processa esta mensagem após a resolução — sem isso a 1ª mensagem do
+    // auto-chat @lid pós-boot seria descartada como eco. ANTES do dedupe:
+    // o re-processamento precisa ver a mensagem como "nova" (a 1ª passada
+    // não a registra). Dedupe continua protegendo reentrega dupla do WAHA.
+    if (!retryAfterResolve && multiChat && !meResolved && adapter.getSessionMe !== undefined) {
+      void resolveBotJids()
+        .then(() => handleMessage(msg, true))
+        .catch(() => {});
+      return;
+    }
+    // 1. Dedupe: WAHA re-entrega o mesmo payload em `message` E `message.any`.
     if (dedupe.isDuplicate(msg)) {
       logger?.info({ chatJid: msg.chatJid, id: msg.id }, "mensagem descartada: duplicada (dedupe)");
       return;
@@ -503,7 +559,7 @@ export function startBridge(deps: {
     // 1. Anti-eco (ciclo 2): eco do próprio bot é descartado em QUALQUER chat;
     //    no self-chat, fromMe SEM id no cache de enviados é o DONO digitando
     //    ("message yourself") — segue como dono.
-    const fromMeClass = classifyFromMeMessage(msg, botJid, sentIdsCache);
+    const fromMeClass = classifyFromMeMessage(msg, sentIdsCache);
     if (fromMeClass === "eco") {
       logger?.info({ chatJid: msg.chatJid, id: msg.id }, "mensagem descartada: eco (fromMe)");
       return;
@@ -519,7 +575,7 @@ export function startBridge(deps: {
     // na develop o grupo funcionava SEM BOT_JID e isso não muda.
     chatAccess: (jid) =>
       multiChat || jid === groupJid ? store.getChatAccess(jid) : undefined,
-      isSelfChat: (jid) => (botJid !== undefined && botJid !== "" ? isSelfChat(jid, botJid) : false),
+      isSelfChat: (jid) => multiChat && isSelfChatAny(jid, [...botJids]),
     });
     if (decision.action === "ignore") {
       logger?.info(

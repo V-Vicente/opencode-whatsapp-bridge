@@ -462,6 +462,23 @@ export class WahaClient {
     return { image, json: { mimetype: json.mimetype ?? "image/png", data: json.data }, raw: { value: raw.value } };
   }
 
+  /**
+   * GET /api/{session}/me → identidade da sessão (fix E2E G2). Fonte:
+   * sessions.controller.ts:96 (@Get(':session/me')) → MeInfo
+   * {id (@c.us), lid? (@lid), jid? (com device), pushName}. O auto-chat real
+   * chega como @lid com número DIFERENTE do @c.us — sem isso o self-chat não
+   * casa e o anti-eco descarta a conversa do dono.
+   */
+  async getSessionMe(): Promise<{ id?: string; lid?: string }> {
+    const me = (await this.requestJson(
+      `/api/${encodeURIComponent(this.config.wahaSession)}/me`,
+    )) as { id?: unknown; lid?: unknown };
+    return {
+      ...(typeof me.id === "string" ? { id: me.id } : {}),
+      ...(typeof me.lid === "string" ? { lid: me.lid } : {}),
+    };
+  }
+
   /** GET /api/sessions/{session} → status (WORKING|SCAN_QR_CODE|FAILED|...). */
   async sessionStatus(): Promise<string> {
     const info = (await this.requestJson(
@@ -584,6 +601,11 @@ export class WahaAdapter implements ChannelAdapter {
 
   onMessage(cb: (msg: InboundMessage) => void): void {
     this.handler = cb;
+  }
+
+  /** Identidade da sessão (me.id/me.lid) — usado pelo bridge p/ botJids. */
+  getSessionMe(): Promise<{ id?: string; lid?: string }> {
+    return this.client.getSessionMe();
   }
 
   onSessionStatus(cb: (status: string) => void): void {

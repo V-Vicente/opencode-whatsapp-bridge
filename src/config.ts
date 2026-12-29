@@ -140,6 +140,18 @@ export function isSelfChat(chatJid: string, botJid: string): boolean {
   return normalizeUserPart(chatJid) === bot;
 }
 
+/**
+ * Self-chat contra um CONJUNTO de JIDs do bot (fix E2E G2): o auto-chat real
+ * chega como @lid do bot com número DIFERENTE do @c.us do BOT_JID — o boot
+ * resolve me.id/me.lid da sessão WAHA e a checagem casa o chatJid contra
+ * QUALQUER forma conhecida, por user-part.
+ */
+export function isSelfChatAny(chatJid: string, botJids: readonly string[]): boolean {
+  const user = normalizeUserPart(chatJid);
+  if (!user) return false;
+  return botJids.some((b) => normalizeUserPart(b) === user);
+}
+
 function parseList(raw: string): string[] {
   return raw
     .split(",")

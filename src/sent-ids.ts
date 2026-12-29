@@ -9,7 +9,7 @@
 // (o WAHA devolve o messageID); na recepção do webhook, chamar
 // `isEcho(id)` antes de rotear. TTL de 10min cobre atrasos normais de
 // entrega sem crescer sem limite.
-import { isSelfChat as isSelfChatExport } from "./config.js";
+import { isSelfChatAny as isSelfChatAnyExport } from "./config.js";
 
 export class SentIds {
   private readonly map = new Map<string, number>();
@@ -53,10 +53,11 @@ export function classifyFromMe(args: {
   fromMe: boolean;
   chatJid: string;
   id: string;
-  botJid: string;
+  /** TODAS as formas do JID do bot (BOT_JID + me.id + me.lid — fix E2E G2). */
+  botJids: readonly string[];
   sentIds: SentIds;
 }): FromMeClass {
   if (args.fromMe && args.sentIds.isEcho(args.id)) return "echo";
-  if (args.fromMe && isSelfChatExport(args.chatJid, args.botJid)) return "self-chat-owner";
+  if (args.fromMe && isSelfChatAnyExport(args.chatJid, args.botJids)) return "self-chat-owner";
   return "from-me-other";
 }
