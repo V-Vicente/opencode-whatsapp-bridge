@@ -10,7 +10,7 @@ function classify(over: Partial<Parameters<typeof classifyFromMe>[0]> = {}) {
     fromMe: true,
     chatJid: "5511000000000@s.whatsapp.net",
     id: "MSG-1",
-    botJid: BOT,
+    botJids: [BOT],
     sentIds: new SentIds(),
     ...over,
   });
@@ -67,7 +67,7 @@ describe("classifyFromMe", () => {
     sent.record("RESPOSTA-1");
     expect(classify({ id: "RESPOSTA-1", sentIds: sent })).toBe("echo");
     // eco tem prioridade sobre self-chat
-    expect(classify({ id: "RESPOSTA-1", sentIds: sent, botJid: "" })).toBe("echo");
+    expect(classify({ id: "RESPOSTA-1", sentIds: sent, botJids: [""], })).toBe("echo");
   });
 
   it("self-chat-owner: !eco && chatJid é self-chat do bot (inclui @lid)", () => {
