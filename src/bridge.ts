@@ -575,6 +575,42 @@ export function startBridge(deps: {
     return cls === "self-chat-owner" ? "self-chat-owner" : "eco";
   }
 
+  /**
+   * Aprendizado preguiçoso LID→PN (fix /add-chat LID): quando chega inbound de
+   * um chat @lid ainda não registrado, o payload WAHA/Baileys pode trazer o
+   * PN alternativo (`chatJidAlt`). Se esse PN já está registrado como chat,
+   * registra o LID como alias do mesmo contato (mesmo nome/access) — a
+   * mensagem passa a ser admitida pelo router. Cobre contatos que não
+   * compartilham grupo com o bot (onde a varredura de /groups do /add-chat
+   * não os encontra): decisão = grupos no cadastro + aprendizado no 1º contato.
+   */
+  function learnLidAlias(msg: InboundMessage): void {
+    if (!multiChat) return;
+    const alt = msg.chatJidAlt;
+    if (!alt || !msg.chatJid.endsWith("@lid") || alt.endsWith("@lid")) return;
+    if (store.getChatAccess(msg.chatJid) !== undefined) return;
+    const stripDevice = (jid: string): string => jid.replace(/:\d+(?=@)/, "");
+    const altUser = stripDevice(alt).split("@")[0] ?? "";
+    if (!altUser) return;
+    const chats = store.listAuthorizedChats();
+    const existing = chats.find(
+      (c) =>
+        c.kind === "chat" &&
+        !c.chatJid.endsWith("@lid") &&
+        !c.chatJid.endsWith("@g.us") &&
+        (stripDevice(c.chatJid).split("@")[0] ?? "") === altUser,
+    );
+    if (!existing) return;
+    const personaKey = store.getChatPersonaKey(existing.chatJid) ?? altUser;
+    const inserted = store.addChatAlias(msg.chatJid, existing.name, existing.access, personaKey);
+    if (inserted) {
+      logger?.info(
+        { chatJid: msg.chatJid, chatJidAlt: alt, name: existing.name, access: existing.access },
+        "LID aprendido a partir do PN registrado (alias do mesmo contato)",
+      );
+    }
+  }
+
   function handleMessage(msg: InboundMessage, retryAfterResolve = false): void {
     // 0. Resolução do me pendente (boot com WAHA offline): tenta DE NOVO e
     // re-processa esta mensagem após a resolução — sem isso a 1ª mensagem do
@@ -625,6 +661,10 @@ export function startBridge(deps: {
     } catch (err) {
       logger?.warn({ err, chatJid: msg.chatJid }, "falha no log de mensagem (não bloqueia o fluxo)");
     }
+
+    // 1c. Aprendizado LID→PN antes do router: se o PN alternativo do payload
+    //     já está registrado, o LID vira alias do mesmo contato e é admitido.
+    learnLidAlias(msg);
 
     // 2. ROUTER (feat/auto-chat-modes): decisão única de admissão, DEPOIS do
     //    dedupe e do anti-eco. ignore → log info + return, SEM reply.

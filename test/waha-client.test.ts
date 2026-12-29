@@ -98,6 +98,29 @@ describe("normalizeMessage (payload WAHA, spike A2)", () => {
     expect(normalizeMessage({ payload: { from: "1203630@g.us" } })?.fromMe).toBe(false);
   });
 
+  it("extrai chatJidAlt/senderJidAlt de _data.key (LID↔PN) quando presentes", () => {
+    const msg = normalizeMessage({
+      payload: {
+        from: "195357208219716@lid",
+        body: "oi",
+        _data: {
+          key: {
+            remoteJid: "195357208219716@lid",
+            remoteJidAlt: "5547933840511@s.whatsapp.net",
+            participantAlt: "5547933840511@s.whatsapp.net",
+          },
+        },
+      },
+    });
+    expect(msg?.chatJid).toBe("195357208219716@lid");
+    expect(msg?.chatJidAlt).toBe("5547933840511@s.whatsapp.net");
+    expect(msg?.senderJidAlt).toBe("5547933840511@s.whatsapp.net");
+    // sem alternativos no payload, campos ausentes (shape legado preservado)
+    const plain = normalizeMessage({ payload: { from: "1203630@g.us", body: "x" } });
+    expect(plain).not.toHaveProperty("chatJidAlt");
+    expect(plain).not.toHaveProperty("senderJidAlt");
+  });
+
   it("retorna null para lixo (sem from, não-objeto, vazio)", () => {
     expect(normalizeMessage(null)).toBeNull();
     expect(normalizeMessage("texto")).toBeNull();
@@ -161,6 +184,46 @@ describe("resolveGroupJid", () => {
     await expect(client.resolveGroupJid()).rejects.toThrow(
       "Grupo 'IA' não encontrado — crie o grupo no WhatsApp e adicione o número da session bridge antes de iniciar o bridge.",
     );
+  });
+});
+
+describe("findLidsByPhone (resolução sem NOWEB store via /groups)", () => {
+  it("varre participantes dos grupos e casa phoneNumber → id @lid, sem duplicar", async () => {
+    const groupsPayload = {
+      "1203630@g.us": {
+        id: "1203630@g.us",
+        participants: [
+          { id: "195357208219716@lid", phoneNumber: "5547933840511@s.whatsapp.net" },
+          { id: "111111111111111@lid", phoneNumber: "5547999999999@s.whatsapp.net" },
+        ],
+      },
+      "1203631@g.us": {
+        id: "1203631@g.us",
+        participants: [
+          { id: "195357208219716@lid", phoneNumber: "5547933840511@s.whatsapp.net" },
+          { id: "222222222222222@lid", phoneNumber: "5547933840511@c.us" },
+        ],
+      },
+    };
+    const { impl, calls } = fetchMock([
+      (url) => (url.includes("/api/bridge/groups") ? jsonResponse(groupsPayload) : undefined),
+    ]);
+    const client = new WahaClient(makeConfig(), { fetchImpl: impl });
+    const lids = await client.findLidsByPhone("5547933840511");
+    expect(lids.sort()).toEqual(["195357208219716@lid", "222222222222222@lid"]);
+    expect(calls[0]?.url).toContain("/api/bridge/groups");
+    expect(calls[0]?.init?.headers).toMatchObject({ "X-Api-Key": "key" });
+    // número inexistente → []
+    const none = await client.findLidsByPhone("5547000000000");
+    expect(none).toEqual([]);
+  });
+
+  it("WAHA responde erro → propaga WahaError (comando degrada com aviso)", async () => {
+    const { impl } = fetchMock([
+      (url) => (url.includes("/groups") ? jsonResponse({ message: "boom" }, 500) : undefined),
+    ]);
+    const client = new WahaClient(makeConfig(), { fetchImpl: impl });
+    await expect(client.findLidsByPhone("5547933840511")).rejects.toBeInstanceOf(WahaError);
   });
 });
 

@@ -76,7 +76,9 @@ export class BridgeStore {
       CREATE TABLE IF NOT EXISTS chats (
         chat_jid TEXT PRIMARY KEY,
         kind TEXT NOT NULL,
-        name TEXT
+        name TEXT,
+        access TEXT NOT NULL DEFAULT 'full',
+        persona_key TEXT
       );
       CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -102,6 +104,7 @@ export class BridgeStore {
       );
     `);
     this.migrateChatsAccess();
+    this.migrateChatsPersona();
     // Seed (ciclo 2): banco novo (owners vazia) herda OWNER_JIDS da env.
     // Backward compat: option opcional; banco existente nunca é re-semeado.
     const seed = opts.seedOwners ?? [];
@@ -147,13 +150,42 @@ export class BridgeStore {
     return rows.map((r) => this.rowToChatEntry(r));
   }
 
-  /** Idempotente: re-add atualiza name/kind (upsert). */
-  addChat(chatJid: string, name?: string): void {
-    this.upsertChat(chatJid, "chat", name);
+  /**
+   * Idempotente: re-add atualiza name/kind (upsert). `personaKey` (opcional)
+   * agrupa todas as formas do mesmo contato (PN @c.us/@s.whatsapp.net + LID)
+   * para /remove-chat remover a persona inteira; em conflito, preserva a
+   * chave existente quando o novo add não traz uma.
+   */
+  addChat(chatJid: string, name?: string, personaKey?: string): void {
+    this.upsertChat(chatJid, "chat", name, personaKey);
   }
 
   addGroup(chatJid: string, name: string): void {
-    this.upsertChat(chatJid, "group", name);
+    this.upsertChat(chatJid, "group", name, undefined);
+  }
+
+  /**
+   * Registra uma forma alias (ex.: LID aprendido a partir do PN já
+   * registrado) preservando nome/access/nível do contato. Não sobrescreve
+   * linha existente (ON CONFLICT DO NOTHING); true = inseriu.
+   */
+  addChatAlias(chatJid: string, name: string | undefined, access: ChatAccess, personaKey?: string): boolean {
+    const info = this.db
+      .prepare(
+        `INSERT INTO chats (chat_jid, kind, name, access, persona_key)
+         VALUES (?, 'chat', ?, ?, ?)
+         ON CONFLICT(chat_jid) DO NOTHING`,
+      )
+      .run(chatJid, name ?? null, access, personaKey ?? null);
+    return info.changes > 0;
+  }
+
+  /** Chave da persona (telefone canônico) da linha; undefined p/ grupo/legado. */
+  getChatPersonaKey(chatJid: string): string | undefined {
+    const row = this.db.prepare("SELECT persona_key FROM chats WHERE chat_jid = ?").get(chatJid) as
+      | { persona_key: string | null }
+      | undefined;
+    return row?.persona_key ?? undefined;
   }
 
   /**
@@ -163,13 +195,21 @@ export class BridgeStore {
    * permissões) fica para autorizações NOVAS via /chat allow. Em conflito,
    * access existente é PRESERVADO (upsert só de kind/name).
    */
-  private upsertChat(chatJid: string, kind: ChatKind, name: string | undefined): void {
+  private upsertChat(
+    chatJid: string,
+    kind: ChatKind,
+    name: string | undefined,
+    personaKey: string | undefined,
+  ): void {
     this.db
       .prepare(
-        `INSERT INTO chats (chat_jid, kind, name, access) VALUES (?, ?, ?, 'full')
-         ON CONFLICT(chat_jid) DO UPDATE SET kind = excluded.kind, name = excluded.name`,
+        `INSERT INTO chats (chat_jid, kind, name, access, persona_key) VALUES (?, ?, ?, 'full', ?)
+         ON CONFLICT(chat_jid) DO UPDATE SET
+           kind = excluded.kind,
+           name = excluded.name,
+           persona_key = COALESCE(excluded.persona_key, chats.persona_key)`,
       )
-      .run(chatJid, kind, name ?? null);
+      .run(chatJid, kind, name ?? null, personaKey ?? null);
   }
 
   /** true se removeu alguém (0 = chat não estava registrado). */
@@ -209,6 +249,14 @@ export class BridgeStore {
       // autorizações NOVAS via /chat allow ... conversar. Roda UMA vez, na
       // própria migração — toda linha pré-existente é legada por definição.
       this.db.exec("UPDATE chats SET access = 'full'");
+    }
+  }
+
+  /** Migração compatível: coluna persona_key (formas do mesmo contato). */
+  private migrateChatsPersona(): void {
+    const cols = this.db.prepare("PRAGMA table_info(chats)").all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "persona_key")) {
+      this.db.exec("ALTER TABLE chats ADD COLUMN persona_key TEXT");
     }
   }
 

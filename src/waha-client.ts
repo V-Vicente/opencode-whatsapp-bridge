@@ -313,7 +313,12 @@ export function normalizeMessage(raw: unknown): InboundMessage | null {
   if (typeof payload.from !== "string" || payload.from === "") return null;
 
   const data = (typeof payload._data === "object" && payload._data !== null ? payload._data : {}) as {
-    key?: { fromMe?: boolean; participant?: string };
+    key?: {
+      fromMe?: boolean;
+      participant?: string;
+      remoteJidAlt?: string;
+      participantAlt?: string;
+    };
   };
   const key = data.key ?? {};
   const fromMe = payload.fromMe === true || key.fromMe === true;
@@ -321,6 +326,10 @@ export function normalizeMessage(raw: unknown): InboundMessage | null {
     (typeof payload.participant === "string" && payload.participant) ||
     (typeof key.participant === "string" && key.participant) ||
     "";
+  const altString = (value: unknown): string | undefined =>
+    typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+  const chatJidAlt = altString(key.remoteJidAlt) ?? altString(payload.remoteJidAlt);
+  const senderJidAlt = altString(key.participantAlt) ?? altString(payload.participantAlt);
   const timestampRaw = typeof payload.timestamp === "number" ? payload.timestamp : Date.now();
   // Baileys/WAHA costuma mandar segundos; timestamp ms tem 13 dígitos.
   const timestamp = timestampRaw < 1e12 ? timestampRaw * 1000 : timestampRaw;
@@ -338,6 +347,8 @@ export function normalizeMessage(raw: unknown): InboundMessage | null {
     timestamp,
     ...(media !== undefined ? { media } : {}),
     ...(quoted !== undefined ? { quoted } : {}),
+    ...(chatJidAlt !== undefined ? { chatJidAlt } : {}),
+    ...(senderJidAlt !== undefined ? { senderJidAlt } : {}),
   };
 }
 
@@ -445,6 +456,65 @@ export class WahaClient {
       out.push({ jid, name });
     }
     return out;
+  }
+
+  /**
+   * Resolve LIDs conhecidos de um número (E.164 só dígitos) varrendo os
+   * participantes dos grupos da sessão (`GET /api/{session}/groups`).
+   *
+   * Decisão (fix /add-chat LID): `/lids/pn/{phone}` e `/contacts` exigem o
+   * NOWEB store habilitado, que em produção retorna HTTP 400. `/groups`, por
+   * outro lado, funciona sem store e traz cada participante como
+   * `{ id: "<lid>@lid", phoneNumber: "<pn>@s.whatsapp.net" }`. A varredura
+   * cobre contatos que compartilham algum grupo com o bot; para os demais, o
+   * bridge faz aprendizado preguiçoso via `remoteJidAlt` do inbound.
+   */
+  async findLidsByPhone(phone: string): Promise<string[]> {
+    const digits = phone.replace(/\D/g, "");
+    if (!digits) return [];
+    let groups: unknown;
+    try {
+      groups = await this.requestJson(
+        `/api/${encodeURIComponent(this.config.wahaSession)}/groups`,
+      );
+    } catch (err) {
+      if (err instanceof WahaError) throw err;
+      throw new WahaError(
+        `WAHA inacessível em ${this.baseUrl}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    const lids = new Set<string>();
+    const visitGroup = (group: unknown): void => {
+      if (typeof group !== "object" || group === null) return;
+      const participants = (group as { participants?: unknown }).participants;
+      if (!Array.isArray(participants)) return;
+      for (const raw of participants) {
+        if (typeof raw !== "object" || raw === null) continue;
+        const p = raw as { id?: unknown; phoneNumber?: unknown; pn?: unknown; lid?: unknown };
+        const id = typeof p.id === "string" ? p.id : "";
+        const lidCandidate =
+          id.endsWith("@lid")
+            ? id
+            : typeof p.lid === "string" && p.lid.endsWith("@lid")
+              ? p.lid
+              : undefined;
+        if (lidCandidate === undefined) continue;
+        const phones = [p.phoneNumber, p.pn].filter((v): v is string => typeof v === "string");
+        const matches = phones.some(
+          (pn) => pn.split("@")[0]?.split(":")[0]?.replace(/\D/g, "") === digits,
+        );
+        if (matches) {
+          const lidUser = lidCandidate.split("@")[0]?.split(":")[0] ?? "";
+          if (lidUser !== "") lids.add(`${lidUser}@lid`);
+        }
+      }
+    };
+    if (Array.isArray(groups)) {
+      for (const g of groups) visitGroup(g);
+    } else if (typeof groups === "object" && groups !== null) {
+      for (const g of Object.values(groups)) visitGroup(g);
+    }
+    return [...lids];
   }
 
   async resolveGroupJid(): Promise<string> {

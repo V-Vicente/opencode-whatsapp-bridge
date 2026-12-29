@@ -46,6 +46,12 @@ export type CommandResult = { handled: boolean; reply?: string };
 /** Interface local do WAHA injetada (testes usam fake — nunca WahaClient real). */
 export type CommandsWaha = {
   listChats(): Promise<Array<{ jid: string; name: string }>>;
+  /**
+   * Resolve LIDs conhecidos para um número E.164 (só dígitos) varrendo os
+   * grupos da sessão no WAHA. Opcional: fakes/adapters antigos sem isso
+   * registram só as formas PN; o LID é aprendido no primeiro inbound.
+   */
+  findLidsByPhone?(phone: string): Promise<string[]>;
 };
 
 export type AdminCommandsDeps = {
@@ -93,6 +99,62 @@ export function normalizeJidInput(raw: string): string | null {
   return null;
 }
 
+/**
+ * Normaliza número digitado pelo dono para E.164 só dígitos (ex.:
+ * "47 93384-0511" → "5547933840511"; "+55 47 93384-0511" → idem).
+ * Aceita 10/11 dígitos locais (DDD + número) e prefixa DDI 55; aceita 12/13
+ * dígitos começando em 55; com "+" aceita E.164 (10..15 dígitos). Qualquer
+ * coisa incompleta/ambígua (ex.: "47") → null (o comando pede o número
+ * completo em vez de gravar um JID falso como "47@s.whatsapp.net").
+ */
+export function normalizePhoneNumber(raw: string): string | null {
+  const value = raw.trim();
+  if (!value) return null;
+  if (!/^[+\d\s\-().]+$/.test(value)) return null;
+  // "+" só é aceito no começo (E.164).
+  if (value.indexOf("+", 1) !== -1) return null;
+  const hasPlus = value.startsWith("+");
+  const digits = value.replace(/\D/g, "");
+  if (hasPlus) {
+    return digits.length >= 10 && digits.length <= 15 ? digits : null;
+  }
+  if (digits.length === 10 || digits.length === 11) return `55${digits}`;
+  if ((digits.length === 12 || digits.length === 13) && digits.startsWith("55")) return digits;
+  return null;
+}
+
+const INVALID_PHONE_REPLY =
+  "Número inválido ou incompleto. Informe DDI + DDD + número (ex.: +55 47 93384-0511).";
+
+/**
+ * Separa os argumentos de /add-chat em identificador (número que pode ter
+ * espaços/pontuação ou JID) e nome opcional. Ex.: ["47", "93384-0511",
+ * "Eduarda"] → identifier "47 93384-0511", name "Eduarda".
+ */
+function parseAddChatArgs(args: string[]): { identifier: string; name?: string } {
+  const first = args[0];
+  if (first === undefined) return { identifier: "" };
+  if (first.includes("@")) {
+    const name = args.slice(1).join(" ").trim();
+    return name ? { identifier: first, name } : { identifier: first };
+  }
+  const phoneToken = /^[+(]?\d[\d\s\-().]*$/;
+  let end = 0;
+  const parts: string[] = [];
+  let token: string | undefined = args[end];
+  while (token !== undefined && phoneToken.test(token)) {
+    parts.push(token);
+    end += 1;
+    token = args[end];
+  }
+  if (end === 0) {
+    return { identifier: args.join(" ") };
+  }
+  const identifier = parts.join(" ");
+  const name = args.slice(end).join(" ").trim();
+  return name ? { identifier, name } : { identifier };
+}
+
 /** Parte do usuário de um JID ("5511@s.whatsapp.net" → "5511"). */
 function userPart(jid: string): string {
   return jid.split("@")[0] ?? jid;
@@ -119,7 +181,7 @@ const HELP = [
   "/remove-owner <jid|número>",
   "/chats — chats registrados",
   "/add-chat <número> [nome]",
-  "/remove-chat <número|nome>",
+  "/remove-chat <número|nome|jid>",
   "/groups — grupos do WhatsApp",
   "/add-group <nome>",
   "/remove-group <nome>",
@@ -192,11 +254,11 @@ export class AdminCommands {
       case "chats":
         return { handled: true, reply: this.replyChats() };
       case "add-chat": {
-        const name = args.slice(1).join(" ").trim() || undefined;
-        return { handled: true, reply: this.addChat(args[0] ?? "", name) };
+        const parsed = parseAddChatArgs(args);
+        return { handled: true, reply: await this.addChat(parsed.identifier, parsed.name) };
       }
       case "remove-chat":
-        return { handled: true, reply: this.removeChat(args.join(" ")) };
+        return { handled: true, reply: await this.removeChat(args.join(" ")) };
       case "groups":
         return { handled: true, reply: await this.replyGroups() };
       case "add-group":
@@ -361,14 +423,73 @@ export class AdminCommands {
       .join("\n")}`;
   }
 
-  private addChat(raw: string, name?: string): string {
-    const jid = normalizeJidInput(raw);
-    if (!jid) return "Uso: /add-chat <número> [nome]";
-    if (this.deps.store.listChats().some((c) => c.chatJid === jid)) {
+  private async addChat(raw: string, name?: string): Promise<string> {
+    const value = raw.trim();
+    if (!value) return "Uso: /add-chat <número> [nome]";
+
+    let phone: string | null = null;
+    let forms: string[] = [];
+    let personaKey: string | undefined;
+
+    if (value.includes("@")) {
+      const compact = value.replace(/\s+/g, "");
+      const [userRaw, ...rest] = compact.split("@");
+      const user = userRaw ?? "";
+      const domain = (rest.join("@") || "").toLowerCase();
+      if ((domain === "s.whatsapp.net" || domain === "c.us") && /^\d+$/.test(user)) {
+        phone = normalizePhoneNumber(user);
+        if (phone === null) return INVALID_PHONE_REPLY;
+      } else {
+        // JID explícito (@lid, etc.): registra a forma informada como veio.
+        const jid = stripDeviceSuffix(compact);
+        forms = [jid];
+        if (domain === "lid") personaKey = `lid:${user}`;
+      }
+    } else {
+      phone = normalizePhoneNumber(value);
+      if (phone === null) return INVALID_PHONE_REPLY;
+    }
+
+    let warning = "";
+    if (phone !== null) {
+      personaKey = phone;
+      // PN chega do WAHA como @c.us (ensureSuffix/toCusFormat) e também é
+      // usado como @s.whatsapp.net no store/WAHA groups; registramos ambas
+      // as formas para o router (casamento exato por chatJid) admitir as duas.
+      const pnForms = [`${phone}@s.whatsapp.net`, `${phone}@c.us`];
+      let lidForms: string[] = [];
+      const resolver = this.deps.waha.findLidsByPhone;
+      if (resolver !== undefined) {
+        try {
+          const resolved = await resolver.call(this.deps.waha, phone);
+          lidForms = resolved
+            .filter((j) => j.endsWith("@lid"))
+            .map((j) => stripDeviceSuffix(j.trim()));
+        } catch (err) {
+          warning = `
+Aviso: não consegui resolver o LID no WAHA (${
+            err instanceof Error ? err.message : String(err)
+          }); registrei só as formas de número — o LID será aprendido no primeiro contato.`;
+        }
+      }
+      forms = [...pnForms, ...lidForms];
+    }
+
+    const uniqueForms = [...new Set(forms.filter((f) => f !== ""))];
+    if (uniqueForms.length === 0) return INVALID_PHONE_REPLY;
+
+    const existing = new Set(this.deps.store.listChats().map((c) => c.chatJid));
+    if (uniqueForms.every((f) => existing.has(f))) {
       return "Esse chat já está registrado.";
     }
-    this.deps.store.addChat(jid, name);
-    return `Chat registrado: ${jid}${name ? ` (${name})` : ""}`;
+    for (const form of uniqueForms) {
+      this.deps.store.addChat(form, name, personaKey);
+    }
+    const primary = phone !== null ? `${phone}@s.whatsapp.net` : uniqueForms[0];
+    const extra = uniqueForms.filter((f) => f !== primary);
+    const lines = [`Chat registrado: ${primary}${name ? ` (${name})` : ""}`];
+    if (extra.length > 0) lines.push(`Formas registradas: ${extra.join(", ")}`);
+    return lines.join("\n") + warning;
   }
 
   /** Casa número (user part) OU nome (case-insensitive, exato). */
@@ -382,12 +503,85 @@ export class AdminCommands {
     return chats.find((c) => (c.name ?? "").toLowerCase() === lower) ?? null;
   }
 
-  private removeChat(query: string): string {
-    const chat = this.findChat(query);
-    if (!chat) return "Chat não encontrado.";
-    if (chat.kind === "group") return "Use /remove-group para grupos.";
-    this.deps.store.removeChat(chat.chatJid);
-    return `Chat removido: ${chat.chatJid}`;
+  /**
+   * Remove TODAS as formas registradas da mesma persona (PN @c.us/
+   * @s.whatsapp.net + LID): casa por JID/número/nome, agrupa por persona_key
+   * e, para registros legados sem chave, expande por nome/idêntico de
+   * usuário. Números passam pelo mesmo normalizador do /add-chat.
+   */
+  private async removeChat(rawQuery: string): Promise<string> {
+    const query = rawQuery.trim();
+    if (!query) return "Uso: /remove-chat <número|nome|jid>";
+    const chats = this.deps.store.listChats();
+    const matched = new Set<string>();
+
+    if (query.includes("@")) {
+      const compact = query.replace(/\s+/g, "");
+      const target = stripDeviceSuffix(compact);
+      const targetUser = userPart(target);
+      for (const c of chats) {
+        const cUser = userPart(stripDeviceSuffix(c.chatJid));
+        if (c.chatJid === target || cUser === targetUser) matched.add(c.chatJid);
+      }
+    } else {
+      const phone = normalizePhoneNumber(query);
+      if (phone !== null) {
+        for (const c of chats) {
+          if (userPart(stripDeviceSuffix(c.chatJid)) === phone) matched.add(c.chatJid);
+        }
+        const resolver = this.deps.waha.findLidsByPhone;
+        if (resolver !== undefined) {
+          try {
+            const lids = await resolver.call(this.deps.waha, phone);
+            const lidUsers = new Set(lids.map((l) => userPart(stripDeviceSuffix(l.trim()))));
+            for (const c of chats) {
+              if (lidUsers.has(userPart(stripDeviceSuffix(c.chatJid)))) matched.add(c.chatJid);
+            }
+          } catch {
+            // degradação: persona_key/nome ainda removem as formas conhecidas
+          }
+        }
+      }
+      if (matched.size === 0) {
+        const lower = query.toLowerCase();
+        for (const c of chats) {
+          if ((c.name ?? "").toLowerCase() === lower) matched.add(c.chatJid);
+        }
+      }
+    }
+
+    if (matched.size === 0) return "Chat não encontrado.";
+    const chatRows = chats.filter((c) => matched.has(c.chatJid) && c.kind !== "group");
+    if (chatRows.length === 0) return "Use /remove-group para grupos.";
+
+    const personaKeys = new Set<string>();
+    const names = new Set<string>();
+    const users = new Set<string>();
+    for (const row of chatRows) {
+      const key = this.deps.store.getChatPersonaKey(row.chatJid);
+      if (key) personaKeys.add(key);
+      if (row.name) names.add(row.name.toLowerCase());
+      users.add(userPart(stripDeviceSuffix(row.chatJid)));
+    }
+
+    const toRemove = new Set(chatRows.map((r) => r.chatJid));
+    for (const c of chats) {
+      if (c.kind === "group" || toRemove.has(c.chatJid)) continue;
+      const key = this.deps.store.getChatPersonaKey(c.chatJid);
+      const samePersona = key !== undefined && personaKeys.has(key);
+      const sameUser = users.has(userPart(stripDeviceSuffix(c.chatJid)));
+      const sameName =
+        c.name !== undefined &&
+        names.has(c.name.toLowerCase()) &&
+        (personaKeys.size === 0 || key === undefined || personaKeys.has(key));
+      if (samePersona || sameUser || sameName) toRemove.add(c.chatJid);
+    }
+
+    const removed = [...toRemove];
+    for (const jid of removed) this.deps.store.removeChat(jid);
+    return removed.length === 1
+      ? `Chat removido: ${removed[0]}`
+      : `Chats removidos: ${removed.join(", ")}`;
   }
 
   // ---- grupos (via WAHA) ----

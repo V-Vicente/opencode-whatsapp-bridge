@@ -143,7 +143,7 @@ describe("auto-chat do bot casa @lid e @c.us (fix E2E G2)", () => {
       sentIds: sentIds ?? new SentIds(),
       logger,
     });
-    return { sent, feed, oc, logger };
+    return { sent, feed, oc, logger, store };
   }
 
   it("fromMe no auto-chat forma @lid (LID≠número do BOT_JID) vira comando — NÃO é eco", async () => {
@@ -154,6 +154,65 @@ describe("auto-chat do bot casa @lid e @c.us (fix E2E G2)", () => {
       { timeout: 2000 },
     );
     expect(sent[0]?.text).toContain("Modo:");
+  });
+
+  it("aprendizado preguiçoso LID→PN: LID não registrado com chatJidAlt de PN registrado vira alias e é admitido", async () => {
+    const { feed, oc, store } = boot();
+    store.addChat("5547933840511@s.whatsapp.net", "Eduarda", "5547933840511");
+    const lid = "195357208219716@lid";
+    feed(
+      msg({
+        chatJid: lid,
+        senderJid: lid,
+        fromMe: false,
+        id: "learn-1",
+        text: "oi, tudo bem?",
+        chatJidAlt: "5547933840511@s.whatsapp.net",
+      }),
+    );
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1), { timeout: 2000 });
+    expect(oc.prompts[0]?.text).toBe("oi, tudo bem?");
+    expect(store.listAuthorizedChats()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ chatJid: lid, kind: "chat", name: "Eduarda", access: "full" }),
+      ]),
+    );
+    expect(store.getChatPersonaKey(lid)).toBe("5547933840511");
+  });
+
+  it("aprendizado LID→PN preserva access 'chat' do PN e não cria alias sem PN registrado", async () => {
+    const { feed, oc, store } = boot();
+    store.addChat("5547933840511@s.whatsapp.net", "Eduarda", "5547933840511");
+    store.setChatAccess("5547933840511@s.whatsapp.net", "chat");
+    const lid = "195357208219716@lid";
+    feed(
+      msg({
+        chatJid: lid,
+        senderJid: lid,
+        fromMe: false,
+        id: "learn-2",
+        text: "oi",
+        chatJidAlt: "5547933840511@s.whatsapp.net",
+      }),
+    );
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1), { timeout: 2000 });
+    expect(store.getChatAccess(lid)).toBe("chat");
+
+    // LID de outro número sem PN cadastrado continua descartado (sem alias)
+    const unknown = "999999999999999@lid";
+    feed(
+      msg({
+        chatJid: unknown,
+        senderJid: unknown,
+        fromMe: false,
+        id: "learn-3",
+        text: "oi",
+        chatJidAlt: "5547999999999@s.whatsapp.net",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(oc.prompts).toHaveLength(1);
+    expect(store.getChatAccess(unknown)).toBeUndefined();
   });
 
   it("fromMe no auto-chat forma @c.us continua virando comando (regressão)", async () => {

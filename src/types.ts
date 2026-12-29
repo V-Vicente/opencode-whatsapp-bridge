@@ -28,6 +28,14 @@ export type InboundMessage = {
    * vai ao prompt só como indicação textual. NUNCA influencia permissões.
    */
   quoted?: { senderJid?: string; text: string; hasMedia: boolean; mediaMimetype?: string };
+  /**
+   * JID alternativo do chat (LID↔PN) vindo do payload WAHA/Baileys
+   * (`_data.key.remoteJidAlt`). Usado pelo bridge para aprendizado preguiçoso
+   * LID↔PN quando um chat LID chega antes de ter sido resolvido no cadastro.
+   */
+  chatJidAlt?: string;
+  /** JID alternativo do remetente (`_data.key.participantAlt`), mesmo fim. */
+  senderJidAlt?: string;
 };
 
 export type OutboundMessage = {

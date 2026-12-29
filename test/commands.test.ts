@@ -4,7 +4,13 @@ import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { AdminCommands, normalizeJidInput, type CommandContext, type CommandsWaha } from "../src/commands.js";
+import {
+  AdminCommands,
+  normalizeJidInput,
+  normalizePhoneNumber,
+  type CommandContext,
+  type CommandsWaha,
+} from "../src/commands.js";
 import type { Config } from "../src/config.js";
 import { BridgeStore } from "../src/store.js";
 
@@ -27,6 +33,23 @@ describe("normalizeJidInput", () => {
     expect(normalizeJidInput("5511 @s.whatsapp.net")).toBe("5511@s.whatsapp.net");
     expect(normalizeJidInput("Grupo IA")).toBeNull();
     expect(normalizeJidInput("")).toBeNull();
+  });
+});
+
+describe("normalizePhoneNumber", () => {
+  it("normaliza DDD+número para +55 e aceita formatos com espaços/parênteses/traço", () => {
+    expect(normalizePhoneNumber("47 93384-0511")).toBe("5547933840511");
+    expect(normalizePhoneNumber("(47) 93384-0511")).toBe("5547933840511");
+    expect(normalizePhoneNumber("+55 47 93384-0511")).toBe("5547933840511");
+    expect(normalizePhoneNumber("5547933840511")).toBe("5547933840511");
+  });
+
+  it("rejeita número incompleto/inválido (não inventa JID curto)", () => {
+    expect(normalizePhoneNumber("47")).toBeNull();
+    expect(normalizePhoneNumber("93384-0511")).toBeNull();
+    expect(normalizePhoneNumber("Eduarda")).toBeNull();
+    expect(normalizePhoneNumber("+55 47 933")).toBeNull();
+    expect(normalizePhoneNumber("")).toBeNull();
   });
 });
 
@@ -93,18 +116,86 @@ describe("AdminCommands", () => {
     await commands.handleCommand("/add-chat 5511888888888 Contato Teste", makeCtx());
     expect(store.listChats()).toEqual([
       { chatJid: "5511888888888@s.whatsapp.net", kind: "chat", name: "Contato Teste" },
+      { chatJid: "5511888888888@c.us", kind: "chat", name: "Contato Teste" },
     ]);
-    // re-add rejeita
-    expect((await commands.handleCommand("/add-chat 5511888888888", makeCtx())).reply).toContain("já está");
+    // re-add rejeita (todas as formas já registradas)
+    const reAdd = await commands.handleCommand("/add-chat 5511888888888", makeCtx());
+    expect(reAdd.reply).toContain("já está");
+    expect(store.listChats()).toHaveLength(2); // não duplica
     expect((await commands.handleCommand("/chats", makeCtx())).reply).toContain("5511888888888@s.whatsapp.net");
-    // remove por nome (case-insensitive)
+    // remove por nome (case-insensitive) remove TODAS as formas
     expect((await commands.handleCommand("/remove-chat contato teste", makeCtx())).reply).toContain("removido");
     expect(store.listChats()).toEqual([]);
-    // remove por número puro (user part)
+    // remove por número puro (user part) remove as duas formas PN
     await commands.handleCommand("/add-chat 5511777777777", makeCtx());
     expect((await commands.handleCommand("/remove-chat 5511777777777", makeCtx())).reply).toContain("removido");
+    expect(store.listChats()).toEqual([]);
     // inexistente
     expect((await commands.handleCommand("/remove-chat fantasma", makeCtx())).reply).toContain("não encontrado");
+  });
+
+  it("/add-chat com número formatado resolve LID no WAHA e registra PN + @c.us + LID", async () => {
+    const seen: string[] = [];
+    waha.findLidsByPhone = async (phone) => {
+      seen.push(phone);
+      return phone === "5547933840511" ? ["195357208219716@lid"] : [];
+    };
+    const res = await commands.handleCommand("/add-chat 47 93384-0511 Eduarda", makeCtx());
+    expect(seen).toEqual(["5547933840511"]); // DDD 47 + número → +55 47 ...
+    expect(res.reply).toContain("5547933840511@s.whatsapp.net");
+    expect(res.reply).toContain("195357208219716@lid");
+    expect(store.listChats()).toEqual([
+      { chatJid: "5547933840511@s.whatsapp.net", kind: "chat", name: "Eduarda" },
+      { chatJid: "5547933840511@c.us", kind: "chat", name: "Eduarda" },
+      { chatJid: "195357208219716@lid", kind: "chat", name: "Eduarda" },
+    ]);
+    for (const jid of [
+      "5547933840511@s.whatsapp.net",
+      "5547933840511@c.us",
+      "195357208219716@lid",
+    ]) {
+      expect(store.getChatAccess(jid)).toBe("full");
+    }
+  });
+
+  it("/add-chat rejeita número incompleto com erro claro e não grava JID falso", async () => {
+    waha.findLidsByPhone = async () => [];
+    const res = await commands.handleCommand("/add-chat 47 Eduarda", makeCtx());
+    expect(res.reply).toContain("incompleto");
+    expect(res.reply).toContain("DDI + DDD + número");
+    expect(store.listChats()).toEqual([]);
+  });
+
+  it("/add-chat degrada se resolução de LID falhar: registra PN e avisa", async () => {
+    waha.findLidsByPhone = async () => {
+      throw new Error("WAHA fora");
+    };
+    const res = await commands.handleCommand("/add-chat 47 93384-0511 Eduarda", makeCtx());
+    expect(res.reply).toContain("Aviso");
+    expect(res.reply).toContain("WAHA fora");
+    expect(store.listChats().map((c) => c.chatJid)).toEqual([
+      "5547933840511@s.whatsapp.net",
+      "5547933840511@c.us",
+    ]);
+  });
+
+  it("/remove-chat remove todas as formas da persona por número e por JID", async () => {
+    waha.findLidsByPhone = async (phone) =>
+      phone === "5547933840511" ? ["195357208219716@lid"] : [];
+    const ctx = makeCtx();
+
+    // por número formatado (DDD + número, com espaços/traço)
+    await commands.handleCommand("/add-chat 47 93384-0511 Eduarda", ctx);
+    expect(store.listChats()).toHaveLength(3);
+    const byNumber = await commands.handleCommand("/remove-chat 47 93384-0511", ctx);
+    expect(byNumber.reply).toContain("removido");
+    expect(store.listChats()).toEqual([]);
+
+    // por JID LID: remove também as formas PN da mesma persona
+    await commands.handleCommand("/add-chat 47 93384-0511 Eduarda", ctx);
+    const byLid = await commands.handleCommand("/remove-chat 195357208219716@lid", ctx);
+    expect(byLid.reply).toContain("removido");
+    expect(store.listChats()).toEqual([]);
   });
 
   it("/groups lista grupos do WAHA; /add-group casa nome e registra como group", async () => {
@@ -130,7 +221,7 @@ describe("AdminCommands", () => {
     expect(res.reply).toContain("WAHA: ok");
     expect(res.reply).toContain("Sessões OpenCode: 1");
     expect(res.reply).toContain("Owners: 1");
-    expect(res.reply).toContain("Chats registrados: 1");
+    expect(res.reply).toContain("Chats registrados: 2");
     // WAHA fora do ar: status não explode
     waha.listChats = async () => {
       throw new Error("boom");

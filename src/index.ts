@@ -686,7 +686,10 @@ export async function main(opts: {
     // Store dos modos do auto-chat (/chat *, /mode *, /admin *): o próprio
     // BridgeStore implementa ModesStore (feat/auto-chat-modes).
     modes: store,
-    waha: { listChats: () => client.listChats() },
+    waha: {
+      listChats: () => client.listChats(),
+      findLidsByPhone: (phone) => client.findLidsByPhone(phone),
+    },
     config,
     reloadSession: (chatJid) => {
       const fn = reloadHook.fn;
