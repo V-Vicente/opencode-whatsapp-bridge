@@ -133,6 +133,24 @@ describe("guarda de configuração (/chat *, /mode *)", () => {
     ]);
   });
 
+  it("admin casa por user-part COM sufixo de device (:33) do remetente", async () => {
+    // Store grava admin sem device (stripDeviceSuffix); o sender do WAHA pode
+    // vir "5511888888888:33@s.whatsapp.net" — a guarda casa as duas formas.
+    const modes = makeModesStore({ admins: ["5511888888888"] });
+    const commands = new AdminCommands({
+      store: {} as never,
+      waha: { listChats: async () => [] },
+      config: fakeConfig,
+      modes,
+    });
+    const res = await commands.handleCommand("/chat allow 5555@s.whatsapp.net conversar", {
+      ...makeCtx({ isOwner: false, senderJid: "5511888888888:33@s.whatsapp.net", chatJid: "5511888888888@s.whatsapp.net" }),
+    });
+    expect(res.handled).toBe(true);
+    expect(res.reply).toContain("Conversa autorizada");
+    expect(modes.chats.get("5555@s.whatsapp.net")).toBe("chat");
+  });
+
   it("admin casa por user-part (jid com @lid)", async () => {
     const modes = makeModesStore();
     modes.addAdmin("5511888888888@lid");

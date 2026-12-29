@@ -98,6 +98,20 @@ function userPart(jid: string): string {
   return jid.split("@")[0] ?? jid;
 }
 
+/**
+ * Remove sufixo de device ("5511:33@s.whatsapp.net" → "5511@s.whatsapp.net"),
+ * como o store (BridgeStore.addAdmin) faz ao gravar admins — a comparação da
+ * guarda PRECISA casar as duas formas (admins casados por user-part, D5).
+ */
+function stripDeviceSuffix(jid: string): string {
+  return jid.replace(/:\d+(?=@)/, "");
+}
+
+/** userPart sem sufixo de device — comparação canônica da guarda de admins. */
+function adminKey(jid: string): string {
+  return userPart(stripDeviceSuffix(jid));
+}
+
 const HELP = [
   "Comandos do dono:",
   "/owners — lista donos",
@@ -147,8 +161,8 @@ export class AdminCommands {
     // auto-chat OU admin (casado por user-part); dono fora do auto-chat recebe
     // aviso educativo; demais são bloqueados SEM executar nada. ----
     if (cmd === "chat" || cmd === "mode") {
-      const senderUser = userPart(ctx.senderJid);
-      const isAdmin = this.modesStore.listAdmins().some((a) => userPart(a) === senderUser);
+      const senderUser = adminKey(ctx.senderJid);
+      const isAdmin = this.modesStore.listAdmins().some((a) => adminKey(a) === senderUser);
       if (!isAdmin) {
         if (ctx.isOwner && ctx.isAutoChat) {
           // ok: dono no console
@@ -288,8 +302,8 @@ export class AdminCommands {
         return `Admin adicionado: ${jid}`;
       }
       const admins = this.modesStore.listAdmins();
-      if (!admins.some((a) => userPart(a) === userPart(jid))) return "Esse admin não existe.";
-      this.modesStore.removeAdmin(admins.find((a) => userPart(a) === userPart(jid)) ?? jid);
+      if (!admins.some((a) => adminKey(a) === adminKey(jid))) return "Esse admin não existe.";
+      this.modesStore.removeAdmin(admins.find((a) => adminKey(a) === adminKey(jid)) ?? jid);
       this.modesStore.logConfigChange(actor, "admin.deny", jid);
       return `Admin removido: ${jid}`;
     }
