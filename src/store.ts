@@ -185,6 +185,12 @@ export class BridgeStore {
     const cols = this.db.prepare("PRAGMA table_info(chats)").all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === "access")) {
       this.db.exec("ALTER TABLE chats ADD COLUMN access TEXT NOT NULL DEFAULT 'chat'");
+      // Chats LEGADOS (registrados antes do auto-chat) mantêm o comportamento
+      // atual: dono conversa livre + permissões governadas por PERMISSION_MODE
+      // = fluxo 'full'. access 'chat' (deny fixo nas permissões) fica só para
+      // autorizações NOVAS via /chat allow ... conversar. Roda UMA vez, na
+      // própria migração — toda linha pré-existente é legada por definição.
+      this.db.exec("UPDATE chats SET access = 'full'");
     }
   }
 
@@ -214,9 +220,29 @@ export class BridgeStore {
     return row.access === "full" ? "full" : "chat";
   }
 
-  /** Upsert do access em chat REGISTRADO; chat inexistente não é criado. */
+  /**
+   * Upsert do access (contrato contracts-auto-chat.md): /chat allow precisa
+   * autorizar chat AINDA NÃO registrado (auto-chat de número novo) — cria a
+   * linha com kind 'chat' quando inexistente; em chat registrado altera
+   * SOMENTE o access (kind/name preservados).
+   */
   setChatAccess(chatJid: string, access: ChatAccess): void {
-    this.db.prepare("UPDATE chats SET access = ? WHERE chat_jid = ?").run(access, chatJid);
+    this.db
+      .prepare(
+        `INSERT INTO chats (chat_jid, kind, name, access) VALUES (?, 'chat', NULL, ?)
+         ON CONFLICT(chat_jid) DO UPDATE SET access = excluded.access`,
+      )
+      .run(chatJid, access);
+  }
+
+  /**
+   * Nega conversa: /chat deny (commands) — DELETE da linha do chat. deny =
+   * chat volta a não existir na config → getChatAccess undefined → router
+   * ignora (mesmo efeito do /remove-chat; coerente com o contrato).
+   * true se removeu (0 = chat não estava registrado).
+   */
+  removeChatAccess(chatJid: string): boolean {
+    return this.db.prepare("DELETE FROM chats WHERE chat_jid = ?").run(chatJid).changes > 0;
   }
 
   listAuthorizedChats(): Array<{

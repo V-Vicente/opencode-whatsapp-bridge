@@ -235,8 +235,10 @@ describe("BridgeStore modos/acesso/auditoria (auto-chat-modes)", () => {
       { chatJid: "5511999@s.whatsapp.net", kind: "chat", name: "Amigo" },
       { chatJid: "grupo@g.us", kind: "group", name: "Turma" },
     ]);
-    expect(migrated.getChatAccess("5511999@s.whatsapp.net")).toBe("chat");
-    expect(migrated.getChatAccess("grupo@g.us")).toBe("chat");
+    // Decisão da integração: chats LEGADOS migram com access 'full' — mantém
+    // o comportamento pré-auto-chat (dono conversa livre + PERMISSION_MODE).
+    expect(migrated.getChatAccess("5511999@s.whatsapp.net")).toBe("full");
+    expect(migrated.getChatAccess("grupo@g.us")).toBe("full");
     expect(migrated.listOwners()).toEqual(["5511888@s.whatsapp.net"]);
     expect(migrated.listAlwaysRules()).toEqual([{ tool: "bash", pattern: "git *" }]);
     migrated.close();
@@ -263,17 +265,41 @@ describe("BridgeStore modos/acesso/auditoria (auto-chat-modes)", () => {
     expect(store.getChatAccess("5555@s.whatsapp.net")).toBe("chat");
   });
 
-  it("setChatAccess: upsert em chat registrado, preserva kind/name; não cria chat inexistente", () => {
+  it("setChatAccess: em chat registrado altera só o access, preserva kind/name", () => {
     store.addChat("5555@s.whatsapp.net", "Alguém");
     store.setChatAccess("5555@s.whatsapp.net", "full");
     expect(store.getChatAccess("5555@s.whatsapp.net")).toBe("full");
     expect(store.listChats()).toEqual([
       { chatJid: "5555@s.whatsapp.net", kind: "chat", name: "Alguém" },
     ]);
-    // chat inexistente: sem efeito (acesso é de chat registrado)
+  });
+
+  it("setChatAccess é UPSERT: /chat allow de número novo cria o chat (kind 'chat')", () => {
+    // Contrato contracts-auto-chat.md ("upsert; existe p/ chats registrados"):
+    // /chat allow <número-novo> precisa autorizar chat ainda não registrado.
     store.setChatAccess("9999@s.whatsapp.net", "full");
-    expect(store.getChatAccess("9999@s.whatsapp.net")).toBeUndefined();
+    expect(store.getChatAccess("9999@s.whatsapp.net")).toBe("full");
+    expect(store.listChats()).toEqual([
+      { chatJid: "9999@s.whatsapp.net", kind: "chat", name: undefined },
+    ]);
+    // idempotente: repetir não duplica
+    store.setChatAccess("9999@s.whatsapp.net", "chat");
+    expect(store.getChatAccess("9999@s.whatsapp.net")).toBe("chat");
     expect(store.listChats()).toHaveLength(1);
+  });
+
+  it("removeChatAccess (deny): DELETE da linha — chat volta a não existir na config", () => {
+    store.addChat("5555@s.whatsapp.net", "Alguém");
+    store.setChatAccess("5555@s.whatsapp.net", "full");
+    expect(store.removeChatAccess("5555@s.whatsapp.net")).toBe(true);
+    expect(store.getChatAccess("5555@s.whatsapp.net")).toBeUndefined();
+    expect(store.listChats()).toHaveLength(0);
+    // inexistente: false, sem erro
+    expect(store.removeChatAccess("5555@s.whatsapp.net")).toBe(false);
+    // upsert-criado também é removível
+    store.setChatAccess("7777@s.whatsapp.net", "chat");
+    store.removeChatAccess("7777@s.whatsapp.net");
+    expect(store.getChatAccess("7777@s.whatsapp.net")).toBeUndefined();
   });
 
   it("listAuthorizedChats lista chats registrados com kind, name e access", () => {
