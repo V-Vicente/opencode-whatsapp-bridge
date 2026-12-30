@@ -1360,3 +1360,86 @@ describe("startBridge — aviso de processamento com subagente e fallback de vaz
     );
   });
 });
+
+describe("fila por chat (perf/fila-por-chat)", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "wa-bridge-fila-"));
+  });
+
+  afterEach(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  function makeStore() {
+    return new BridgeStore(join(tmpDir, `db-${Math.random().toString(36).slice(2)}.sqlite3`));
+  }
+
+  it("prompt lento do chat A NÃO atrasa o primeiro prompt do chat B", async () => {
+    const cfg = makeConfig({ BOT_JID: "559999999999@s.whatsapp.net" });
+    const store = makeStore();
+    const OTHER = "outro@g.us";
+    store.addChat(OTHER, "outro");
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    startBridge({ config: cfg, store, adapter, opencode: oc.opencode, logger: makeFakeLogger() });
+
+    // Prompt A (grupo-alvo) fica pendendo no fake.
+    feed(msg({ id: "a1", text: "prompt A lento" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(oc.prompts[0]?.sessionID).toBe("sess-1");
+
+    // Prompt B de outro chat deve ser despachado MESMO com A pendente.
+    feed(msg({ id: "b1", chatJid: OTHER, text: "prompt B" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(2));
+    expect(oc.prompts[1]?.sessionID).toBe("sess-2");
+    expect(oc.prompts[1]?.text).toBe("prompt B");
+  });
+
+  it("ordem dentro do MESMO chat preservada (prompt 2 só depois do 1)", async () => {
+    const cfg = makeConfig();
+    const store = makeStore();
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    startBridge({ config: cfg, store, adapter, opencode: oc.opencode, logger: makeFakeLogger() });
+
+    feed(msg({ id: "a1", text: "prompt A1" }));
+    feed(msg({ id: "a2", text: "prompt A2" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(oc.prompts[0]?.text).toBe("prompt A1"); // A2 ainda na fila
+
+    oc.resolvePrompt("resp 1");
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(2));
+    expect(oc.prompts[1]?.text).toBe("prompt A2");
+    oc.resolvePrompt("resp 2");
+  });
+
+  it("latência do ciclo prompt→resposta é logada com totalMs", async () => {
+    const cfg = makeConfig();
+    const store = makeStore();
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const logger = makeFakeLogger();
+    startBridge({ config: cfg, store, adapter, opencode: oc.opencode, logger });
+
+    feed(msg({ id: "lat1", text: "meça" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    oc.resolvePrompt("resp");
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+
+    await vi.waitFor(() =>
+      expect(logger.info).toHaveBeenCalledWith(
+        expect.objectContaining({ chatJid: cfg.groupJid, totalMs: expect.any(Number) }),
+        "latência do ciclo prompt→resposta",
+      ),
+    );
+    const call = (logger.info as ReturnType<typeof vi.fn>).mock.calls.find(([, label]) => label === "latência do ciclo prompt→resposta");
+    const payload = call?.[0] as { totalMs: number; promptMs: number; queueMs: number };
+    expect(payload.totalMs).toBeGreaterThanOrEqual(0);
+    expect(payload.totalMs).toBeGreaterThanOrEqual(payload.promptMs);
+    expect(payload.totalMs).toBeGreaterThanOrEqual(payload.queueMs);
+  });
+
+});

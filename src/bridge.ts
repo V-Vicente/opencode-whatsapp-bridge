@@ -338,8 +338,28 @@ export function startBridge(deps: {
   }
   ensureLegacyGroupAccess();
 
-  // Fila de execução: um prompt roda por vez (serialização por chat).
-  let queue: Promise<void> = Promise.resolve();
+  // Fila de execução POR CHAT: chats diferentes rodam em paralelo; dentro do
+  // mesmo chat a ordem dos prompts é preservada (perf/fila-por-chat).
+  const queues = new Map<string, Promise<void>>();
+
+  /**
+   * Encadeia `job` na cauda da fila do chat e devolve a promise do job
+   * (erros propagam para o chamador). A entrada concluída é removida do Map
+   * quando é a cauda corrente — sem vazamento de memória.
+   */
+  function enqueue<T>(chatJid: string, job: () => Promise<T>): Promise<T> {
+    const tail = queues.get(chatJid) ?? Promise.resolve();
+    const run = tail.then(job);
+    const settled = run.then(
+      () => {},
+      () => {},
+    );
+    queues.set(chatJid, settled);
+    void settled.then(() => {
+      if (queues.get(chatJid) === settled) queues.delete(chatJid);
+    });
+    return run;
+  }
 
   // Dedupe de entrega dupla do WAHA (message + message.any).
   const dedupe = new MessageDedupe();
@@ -510,13 +530,19 @@ export function startBridge(deps: {
     const hasAttachment = prepared.kind === "media";
     const attachment = hasAttachment ? prepared.attachment : null;
     const promptTimeoutMs = prepared.kind === "media" ? config.promptMediaTimeoutMs : undefined;
-    // Aviso único de processamento (condição b, fix 2026-12-30): timer por
-    // ciclo, iniciado quando o prompt parte; se a resposta chegar antes,
-    // é cancelado — resposta tardia segue normalmente (sem fallback extra).
+    // Aviso único de processamento (fix 2026-12-30): timer por ciclo,
+    // iniciado quando o prompt parte; cancelado no settle — resposta tardia
+    // segue normalmente. Latência do ciclo (perf/fila-por-chat): do
+    // enfileiramento até o envio (queueMs = espera na fila do chat).
     let clearProcessingNotice: () => void = () => {};
-    queue = queue
-      .then(() => ensureSession(chatJid))
-      .then((sessionID) => {
+    const enqueuedAt = Date.now();
+    const LATENCY_WARN_MS = 15_000;
+    let promptStartedAt = enqueuedAt;
+    let promptMs = 0;
+    let sessionIDAtual: string | undefined;
+    void enqueue(chatJid, () => {
+      promptStartedAt = Date.now();
+      return ensureSession(chatJid).then((sessionID) => {
         const noticeTimer = setTimeout(() => {
           logger?.info({ chatJid, sessionID }, "aviso único de processamento (>15s sem resposta)");
           void sendTo(chatJid, STILL_PROCESSING_TEXT).catch((err: unknown) => {
@@ -530,9 +556,13 @@ export function startBridge(deps: {
             [{ type: "text", text: promptText }],
             promptTimeoutMs !== undefined ? { timeoutMs: promptTimeoutMs } : undefined,
           )
-          .then((parts) => ({ sessionID, parts }));
-      })
-      .finally(() => {
+          .then((parts) => {
+            promptMs = Date.now() - promptStartedAt;
+            sessionIDAtual = sessionID;
+            return { sessionID, parts };
+          });
+      });
+    })      .finally(() => {
         // Limpeza (A6): após o ciclo (resposta, timeout ou erro), apaga o
         // arquivo/frames do tmp — guard do MediaService impede path traversal.
         if (attachment !== null) media?.cleanup(MediaService.pathsOf(attachment));
@@ -582,6 +612,21 @@ export function startBridge(deps: {
         return sendTo(chatJid, EMPTY_REPLY_TEXT).catch((err: unknown) => {
           logger?.warn({ err, chatJid: groupJid }, "falha ao enviar fallback de resposta vazia");
         });
+      })
+      .then(() => {
+        const totalMs = Date.now() - enqueuedAt;
+        const payload = {
+          chatJid,
+          sessionID: sessionIDAtual,
+          totalMs,
+          promptMs,
+          queueMs: promptStartedAt - enqueuedAt,
+        };
+        if (totalMs >= LATENCY_WARN_MS) {
+          logger?.warn(payload, "latência do ciclo prompt→resposta");
+        } else {
+          logger?.info(payload, "latência do ciclo prompt→resposta");
+        }
       })
       .catch((err: unknown) => {
         clearProcessingNotice();
@@ -853,16 +898,11 @@ export function startBridge(deps: {
     // Job na CADEIA da fila: só roda depois dos prompts já enfileirados (que
     // usam a sessão antiga). Erro relança para o router virar reply de erro —
     // mas a fila continua viva para os jobs seguintes.
-    const job = queue.then(() => {
+    return enqueue(chatJid, async () => {
       const removed = store.deleteSession(chatJid);
       logger?.info({ chatJid, removed }, "sessão recarregada (/reload)");
       return removed;
-    });
-    queue = job.then(
-      () => {},
-      () => {},
-    );
-    return job.then((removed) => (removed ? RELOAD_REMOVED : RELOAD_NONE));
+    }).then((removed) => (removed ? RELOAD_REMOVED : RELOAD_NONE));
   }
 
   return {
