@@ -322,3 +322,20 @@ describe("comandos legados mantêm guarda atual (isOwner)", () => {
     expect(res.reply).toBe("Apenas o dono pode usar comandos.");
   });
 });
+
+// fix/chat-silencioso-owner-lid: /chat a seco responde com STATUS + dica de
+// uso (antes devolvia só usage cru; o silêncio real era o descarte a montante
+// no bridge — regressão do bridge em test/owner-lid.test.ts).
+describe("/chat sem subcomando", () => {
+  it("responde com o mesmo output de /chat status + dica de uso", async () => {
+    const modes = makeModesStore();
+    modes.setChatAccess("5511999999999@s.whatsapp.net", "chat");
+    const commands = makeCommands(modes);
+    const res = await commands.handleCommand("/chat", makeCtx());
+    expect(res.reply).toContain("Modo:");
+    expect(res.reply).toContain("Dica: /chat allow <número|nome> [conversar|completo] | /chat deny <número|nome>");
+    // Mesmo output de /chat status, mais a dica.
+    const status = await commands.handleCommand("/chat status", makeCtx());
+    expect(res.reply).toContain(status.reply!);
+  });
+});

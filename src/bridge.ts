@@ -331,6 +331,19 @@ export function startBridge(deps: {
   const groupJid = config.groupJid;
   const ownerJids = config.ownerJids;
 
+  /**
+   * Lista de donos EFETIVA (fix chat-silencioso-owner-lid): o store é a fonte
+   * da verdade — /add-owner grava lá e o bridge precisa ENXERGAR na hora
+   * (antes só config.ownerJids era lido e owners adicionados por comando não
+   * tinham efeito). Fallback defensivo para a env: o seed do construtor copia
+   * OWNER_JIDS na 1ª execução, então store vazio só ocorre em teste/injeção
+   * manual — nesse caso a env preserva o comportamento anterior.
+   */
+  const ownerList = (): string[] => {
+    const owners = store.listOwners();
+    return owners.length > 0 ? owners : ownerJids;
+  };
+
   // GROUP_JID pode chegar vazio/placeholder quando o resolvedor de
   // GROUP_NAME→JID (waha-client/boot, outro dev) ainda não rodou.
   // Nesse caso o bridge NÃO processa nada — só loga o erro claro.
@@ -939,6 +952,49 @@ export function startBridge(deps: {
     handleMessage(msg);
   }
 
+  /**
+   * Aprendizado de alias LID de DONO (fix chat-silencioso-owner-lid): o dono
+   * no chat 1:1 dele com o bot chega com senderJid *@lid cuja user-part
+   * DIFERE do PN em OWNER_JIDS — isOwner não casa e o dono vira chat-only
+   * (comando "/" descartado em silêncio, bug real de 2026-12-30). Aqui, na
+   * 1ª mensagem (ANTES do routeDecision), resolvemos o PN do LID de graça
+   * (remoteJidAlt → cache lidResolvedPn) e, se casar com um dono conhecido,
+   * registramos o LID como alias no store (owners é lista de JIDs — modelo
+   * já usado pelo isOwner). SEM varredura WAHA nem cache de falha: dono não
+   * deve custar sweep; se não der para resolver grátis, o alias é aprendido
+   * numa mensagem posterior que traga chatJidAlt (divergência documentada).
+   */
+  function learnOwnerLid(msg: InboundMessage): void {
+    if (!multiChat) return;
+    const stripDevice = (jid: string): string => jid.replace(/:\d+(?=@)/, "");
+    const userOf = (jid: string): string => stripDevice(jid).split("@")[0] ?? "";
+    // Candidatos: remetente e, em chat 1:1 @lid, o próprio chat (NUNCA @g.us).
+    const candidates = [msg.senderJid];
+    if (msg.chatJid.toLowerCase().endsWith("@lid")) candidates.push(msg.chatJid);
+    const owners = ownerList();
+    const isOwnerUser = (jid: string | undefined): boolean => {
+      if (!jid) return false;
+      const user = userOf(jid);
+      return user !== "" && owners.some((o) => userOf(o) === user);
+    };
+    for (const lid of candidates) {
+      if (!lid || !lid.toLowerCase().endsWith("@lid")) continue;
+      // Já coberto (por user-part — mesmo critério do isOwner): nada a fazer,
+      // evita duplicar PN↔LID no store.
+      if (isOwnerUser(lid)) continue;
+      // Resolução GRÁTIS: remoteJidAlt do payload, senão cache de sucesso
+      // (24h). Sem findPhoneByLid (sweep) nem cache de falha aqui.
+      const now = Date.now();
+      const cached = lidResolvedPn.get(lid);
+      const pn = pnFromPayload(msg) ?? (cached !== undefined && cached.expires > now ? cached.pn : undefined);
+      if (pn === undefined) continue;
+      if (!owners.some((o) => userOf(o) === pn)) continue;
+      store.addOwner(lid);
+      logger?.info({ lidJid: lid, pn }, "alias LID de owner aprendido");
+      owners.push(lid); // mesmo process() não re-adiciona (defensivo)
+    }
+  }
+
   function handleMessage(msg: InboundMessage, retryAfterResolve = false): void {
     // 0. Resolução do me pendente (boot com WAHA offline): tenta DE NOVO e
     // re-processa esta mensagem após a resolução — sem isso a 1ª mensagem do
@@ -996,6 +1052,10 @@ export function startBridge(deps: {
     // 1c. Aprendizado LID→PN antes do router: se o PN alternativo do payload
     //     já está registrado, o LID vira alias do mesmo contato e é admitido.
     learnLidAlias(msg);
+    // Alias LID de DONO (fix chat-silencioso-owner-lid): o dono precisa ser
+    // reconhecido JÁ na 1ª mensagem, antes do owner-check — sem isso o dono
+    // com senderJid *@lid era tratado como chat-only e "/" era descartado.
+    learnOwnerLid(msg);
 
     // 2. ROUTER (feat/auto-chat-modes): decisão única de admissão, DEPOIS do
     //    dedupe e do anti-eco. ignore → log info + return, SEM reply.
@@ -1017,7 +1077,7 @@ export function startBridge(deps: {
       // Qualquer OUTRO texto continua descartado: chat não autorizado NUNCA
       // vira canal de prompt.
       if (decision.reason === IGNORE_UNAUTHORIZED) {
-        const ownerHere = isOwner(msg.senderJid, ownerJids) || fromMeClass === "self-chat-owner";
+        const ownerHere = isOwner(msg.senderJid, ownerList()) || fromMeClass === "self-chat-owner";
         if (ownerHere) {
           if (msg.text.startsWith("/")) {
             if (commands !== undefined) {
@@ -1071,7 +1131,7 @@ export function startBridge(deps: {
 
     // 3. Papéis. Dono = OWNER_JIDS (número OU LID) OU dono digitando no
     //    self-chat (fromMe sem id no cache de enviados).
-    const owner = isOwner(msg.senderJid, ownerJids) || fromMeClass === "self-chat-owner";
+    const owner = isOwner(msg.senderJid, ownerList()) || fromMeClass === "self-chat-owner";
 
     // 4. Rate limit (janela fixa por minuto, GLOBAL — semântica mantida).
     if (!underRateLimit()) {

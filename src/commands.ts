@@ -347,7 +347,9 @@ export class AdminCommands {
 
   private handleChat(args: string[], actor: string): string {
     const sub = args[0] ?? "";
-    if (sub === "status" || sub === "list") {
+    // Sem subcomando (/chat a seco): responde com o STATUS (mesmo output de
+    // /chat status) + dica de uso — ajuda útil em vez de usage cru.
+    if (sub === "status" || sub === "list" || sub === "") {
       const mode = MODE_LABEL[this.modesStore.getMode()];
       const chats = this.modesStore.listAuthorizedChats();
       if (sub === "list") {
@@ -364,6 +366,9 @@ export class AdminCommands {
               .join("\n")}`
           : "Nenhuma conversa autorizada.",
       );
+      if (sub === "") {
+        lines.push("Dica: /chat allow <número|nome> [conversar|completo] | /chat deny <número|nome>");
+      }
       return lines.join("\n");
     }
     if (sub === "allow") {
