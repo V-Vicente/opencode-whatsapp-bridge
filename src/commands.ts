@@ -65,6 +65,12 @@ export type AdminCommandsDeps = {
    */
   reloadSession?: (chatJid: string) => Promise<string>;
   /**
+   * /reset (owner-only): reinicia a sessão do chat (injetada pelo bridge —
+   * mesma mecânica do /reload: job na fila de prompts). Opcional: build sem
+   * wiring responde erro claro em vez de quebrar.
+   */
+  resetSession?: (chatJid: string) => Promise<string>;
+  /**
    * Store dos modos do auto-chat (injetado; testes usam fake). Default: o
    * BridgeStore em `store` (que, pós-integração do Dev A, implementa ModesStore).
    */
@@ -189,6 +195,7 @@ const HELP = [
   "/permissions — regras SEMPRE",
   "/revoke [padrão]",
   "/reload — recarrega a sessão do chat (contexto novo)",
+  "/reset — reinicia a sessão do chat (histórico zerado; só dono)",
   "/chat status — modo do bot + conversas autorizadas",
   "/chat allow <número|nome> [conversar|completo] — promo/rebaixa access",
   "(novos chats nascem com access 'chat' — sem execução; promoção manual via /chat allow)",
@@ -284,6 +291,11 @@ export class AdminCommands {
       case "reload": {
         // Argumento extra é aceito e IGNORADO (sem semântica inventada).
         return { handled: true, reply: await this.reload(ctx.chatJid) };
+      }
+      case "reset": {
+        // /reset é comando de DONO (fica depois da guarda global de dono —
+        // não-dono recebe DENIED_REPLY e a sessão permanece intacta).
+        return { handled: true, reply: await this.reset(ctx.chatJid) };
       }
       case "revoke": {
         const pattern = args.join(" ").trim();
@@ -475,6 +487,21 @@ export class AdminCommands {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return `Erro ao recarregar sessão: ${msg}`;
+    }
+  }
+
+  // ---- reset ----
+
+  private async reset(chatJid: string): Promise<string> {
+    const resetSession = this.deps.resetSession;
+    if (resetSession === undefined) {
+      return "Reset indisponível nesta build — atualize o bridge.";
+    }
+    try {
+      return await resetSession(chatJid);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return `Erro ao reiniciar sessão: ${msg}`;
     }
   }
 

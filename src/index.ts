@@ -810,6 +810,7 @@ export async function main(opts: {
   // reloadSession vive no bridge (cadeia da fila de prompts) — late binding:
   // o hook é preenchido assim que startBridge devolve o handle.
   const reloadHook: { fn?: (chatJid: string) => Promise<string> } = {};
+  const resetHook: { fn?: (chatJid: string) => Promise<string> } = {};
   const commands = new AdminCommands({
     store,
     // Store dos modos do auto-chat (/chat *, /mode *, /admin *): o próprio
@@ -823,6 +824,11 @@ export async function main(opts: {
     reloadSession: (chatJid) => {
       const fn = reloadHook.fn;
       if (fn === undefined) return Promise.reject(new Error("reload indisponível nesta build"));
+      return fn(chatJid);
+    },
+    resetSession: (chatJid) => {
+      const fn = resetHook.fn;
+      if (fn === undefined) return Promise.reject(new Error("reset indisponível nesta build"));
       return fn(chatJid);
     },
   });
@@ -894,6 +900,7 @@ export async function main(opts: {
   }
   const bridge = startBridge({ config, store, adapter, opencode, permissions, commands, sentIds, media, messageLog, logger });
   reloadHook.fn = bridge.reloadSession;
+  resetHook.fn = bridge.resetSession;
   logger.info("bridge iniciado");
   return {
     stop: async () => {

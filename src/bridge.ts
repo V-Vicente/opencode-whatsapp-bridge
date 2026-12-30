@@ -137,6 +137,12 @@ export type BridgeHandle = {
    * mapping → createSession). Retorna a confirmação para o router de comandos.
    */
   reloadSession(chatJid: string): Promise<string>;
+  /**
+   * /reset: reinicia a sessão do chat (mesma mecânica do /reload — job na
+   * cadeia da fila; ensureSession cria sessão nova no próximo prompt).
+   * Owner-only; a guarda vive no router de comandos.
+   */
+  resetSession(chatJid: string): Promise<string>;
 };
 
 // ---- Helpers ----
@@ -498,10 +504,16 @@ export function startBridge(deps: {
   // instrução neutra EXPLÍCITA (o agente não herda o nome do dono por
   // default). Grupos (@g.us) e self-chat do dono NUNCA recebem instrução
   // (exclusões do T2 vencem — não inventar nome pro dono).
+  // Fix 2026-12-30 (caso ses_d3b17ff34ffe: histórico vencido chamava a
+  // interlocutora de "Vicente"): diretiva IMPERATIVA e inequívoca, cobrindo
+  // explicitamente o cenário de histórico desatualizado. Redação neutra em
+  // gênero (não sabemos o gênero do contato). Decisão do gestor: permanece
+  // como prefixo POR MENSAGEM (recência em cada turno); /reset zera o
+  // histórico vencido.
   const INTERLOCUTOR_PREFIX = (nome: string): string =>
-    `[Você está conversando com ${nome}. Dirija-se a ele/ela pelo nome.]\n\n`;
+    `[IDENTIDADE DO INTERLOCUTOR: o nome do interlocutor é "${nome}". Trate-o sempre como "${nome}" e use esse nome ao se dirigir a ele. NÃO use nenhum outro nome — nem "Vicente", nem o nome do dono — mesmo que mensagens anteriores desta conversa usem outro nome: o histórico anterior pode estar desatualizado.]\n\n`;
   const INTERLOCUTOR_NEUTRAL_PREFIX =
-    "[Você está conversando com um contato cujo nome não foi informado — trate-o sem nome e NÃO assuma que é o dono/Vicente.]\n\n";
+    "[IDENTIDADE DO INTERLOCUTOR: é um contato anônimo — o nome não foi informado. Trate-o sem nome e NÃO assuma que é o dono (Vicente), mesmo que mensagens anteriores sugiram isso: o histórico anterior pode estar desatualizado.]\n\n";
   /** TTL curto do cache de pushname (nunca infinito; nome novo aparece em ≤5min). */
   const CONTACT_NAME_CACHE_TTL_MS = 5 * 60 * 1000;
   const contactNameCache = new Map<string, { name: string | undefined; at: number }>();
@@ -1144,23 +1156,37 @@ export function startBridge(deps: {
     throw err;
   });
 
-  // ---- /reload ----
+  // ---- /reload e /reset ----
   const RELOAD_REMOVED = "🔄 Sessão recarregada — próximo prompt abre contexto novo";
   const RELOAD_NONE = "🔄 Nenhuma sessão ativa para este chat — próximo prompt criará uma nova";
+  // /reset (fix caso ses_d3b17ff34ffe): zera o histórico vencido da sessão.
+  // Confirmação SEM marcador — o bridge adiciona o prefixo padrão do dono.
+  const RESET_REMOVED = "Sessão do chat reiniciada.";
+  const RESET_NONE = RELOAD_NONE;
 
-  function reloadSession(chatJid: string): Promise<string> {
-    // Job na CADEIA da fila: só roda depois dos prompts já enfileirados (que
-    // usam a sessão antiga). Erro relança para o router virar reply de erro —
-    // mas a fila continua viva para os jobs seguintes.
+  /** Mecânica compartilhada /reload e /reset: apaga o mapping chat→session no
+   * store (job na CADEIA da fila); ensureSession cria sessão NOVA no próximo
+   * prompt. Erro relança para o router virar reply de erro — a fila segue
+   * viva para os jobs seguintes. */
+  function dropChatSession(chatJid: string, origem: string, replyRemovida: string, replyNenhuma: string): Promise<string> {
     return enqueue(chatJid, async () => {
       const removed = store.deleteSession(chatJid);
-      logger?.info({ chatJid, removed }, "sessão recarregada (/reload)");
-      return removed;
-    }).then((removed) => (removed ? RELOAD_REMOVED : RELOAD_NONE));
+      logger?.info({ chatJid, removed, origem }, "sessão descartada");
+      return removed ? replyRemovida : replyNenhuma;
+    });
+  }
+
+  function reloadSession(chatJid: string): Promise<string> {
+    return dropChatSession(chatJid, "/reload", RELOAD_REMOVED, RELOAD_NONE);
+  }
+
+  function resetSession(chatJid: string): Promise<string> {
+    return dropChatSession(chatJid, "/reset", RESET_REMOVED, RESET_NONE);
   }
 
   return {
     stop: () => adapter.stop(),
     reloadSession,
+    resetSession,
   };
 }

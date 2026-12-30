@@ -327,3 +327,72 @@ describe("AdminCommands /reload", () => {
     expect(res.reply).toContain("/reload");
   });
 });
+
+describe("AdminCommands /reset (owner-only)", () => {
+  let dir: string;
+  let store: BridgeStore;
+  let calls: string[];
+  let resetSession: (chatJid: string) => Promise<string>;
+
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(tmpdir(), "wa-bridge-reset-"));
+    store = new BridgeStore(path.join(dir, "bridge.sqlite3"));
+    store.addOwner("5511999999999@s.whatsapp.net");
+    calls = [];
+    resetSession = async (chatJid) => {
+      calls.push(chatJid);
+      return "Sessão do chat reiniciada.";
+    };
+  });
+
+  afterEach(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function make(deps: { resetSession?: (chatJid: string) => Promise<string> } = {}) {
+    return new AdminCommands({
+      store,
+      waha: { listChats: async () => [] },
+      config: fakeConfig,
+      resetSession,
+      ...deps,
+    });
+  }
+
+  it("dono: executa resetSession(chatJid) e devolve a confirmação (sem marcador)", async () => {
+    const res = await make().handleCommand("/reset", makeCtx());
+    expect(calls).toEqual([makeCtx().chatJid]);
+    expect(res).toEqual({ handled: true, reply: "Sessão do chat reiniciada." });
+  });
+
+  it("não-dono (mesmo em chat autorizado): DENIED_REPLY e resetSession NÃO é chamada", async () => {
+    const res = await make().handleCommand("/reset", makeCtx({ isOwner: false, senderJid: "777@lid" }));
+    expect(res).toEqual({ handled: true, reply: "Apenas o dono pode usar comandos." });
+    expect(calls).toEqual([]);
+  });
+
+  it("sem resetSession nas deps: reply de erro claro (opcional-nullable)", async () => {
+    const res = await make({ resetSession: undefined }).handleCommand("/reset", makeCtx());
+    expect(res.handled).toBe(true);
+    expect(res.reply).toContain("indisponível");
+    expect(calls).toEqual([]);
+  });
+
+  it("resetSession rejeita → reply de erro claro, sem crash", async () => {
+    const res = await make({
+      resetSession: async () => {
+        throw new Error("boom");
+      },
+    }).handleCommand("/reset", makeCtx());
+    expect(res.handled).toBe(true);
+    expect(res.reply).toContain("Erro");
+    expect(res.reply).toContain("boom");
+  });
+
+  it("/help lista /reset ao lado do /reload", async () => {
+    const res = await make().handleCommand("/help", makeCtx());
+    expect(res.reply).toContain("/reset");
+    expect(res.reply).toContain("/reload");
+  });
+});

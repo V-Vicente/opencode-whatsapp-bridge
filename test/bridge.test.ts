@@ -1185,6 +1185,117 @@ describe("reloadSession (startBridge — /reload)", () => {
   });
 });
 
+// ---- /reset (feat/identidade-forte-reset) ----
+//
+// Mesma mecânica do /reload (job na cadeia da fila), mas com resposta sem
+// marcador; guard de dono vive no router (commands.ts).
+describe("resetSession (startBridge — /reset)", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "wa-bridge-reset-"));
+  });
+
+  afterEach(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function makeStore() {
+    return new BridgeStore(join(tmpDir, `db-${Math.random().toString(36).slice(2)}.sqlite3`));
+  }
+
+  it("dono: destrói a sessão atual; próximo prompt cria sessão NOVA (sessionID diferente) e responde confirmação", async () => {
+    const cfg = makeConfig();
+    const store = makeStore();
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const handle = startBridge({ config: cfg, store, adapter, opencode: oc.opencode, logger: makeFakeLogger() });
+
+    feed(msg({ id: "p1", text: "prompt um" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(store.getSession(cfg.groupJid)?.sessionId).toBe("sess-1");
+    oc.resolvePrompt("resp 1");
+
+    const reply = await handle.resetSession(cfg.groupJid);
+    expect(reply).toBe("Sessão do chat reiniciada.");
+    expect(store.getSession(cfg.groupJid)).toBeNull();
+
+    feed(msg({ id: "p2", text: "prompt dois" }));
+    await vi.waitFor(() => expect(oc.created).toHaveLength(2));
+    expect(oc.prompts[1]?.sessionID).toBe("sess-2"); // sessão NOVA
+    oc.resolvePrompt("resp 2");
+    await vi.waitFor(() => expect(oc.created).toHaveLength(2));
+  });
+
+  it("sem sessão para o chat: resposta ok (nenhuma sessão), sem crash", async () => {
+    const cfg = makeConfig();
+    const store = makeStore();
+    const { adapter } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const logger = makeFakeLogger();
+    const handle = startBridge({ config: cfg, store, adapter, opencode: oc.opencode, logger });
+
+    const reply = await handle.resetSession("nao-existe@s.whatsapp.net");
+    expect(reply).toBe("🔄 Nenhuma sessão ativa para este chat — próximo prompt criará uma nova");
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ chatJid: "nao-existe@s.whatsapp.net", origem: "/reset" }),
+      expect.any(String),
+    );
+  });
+
+  it("reset roda NA CADEIA DA FILA: não derruba a sessão de prompt em execução", async () => {
+    const cfg = makeConfig();
+    const store = makeStore();
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const handle = startBridge({ config: cfg, store, adapter, opencode: oc.opencode, logger: makeFakeLogger() });
+
+    feed(msg({ id: "p1", text: "prompt um" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    const resetPromise = handle.resetSession(cfg.groupJid);
+    await new Promise((r) => setTimeout(r, 20));
+    // sessão antiga preservada enquanto o prompt está em execução
+    expect(store.getSession(cfg.groupJid)?.sessionId).toBe("sess-1");
+
+    oc.resolvePrompt("resp 1");
+    expect(await resetPromise).toBe("Sessão do chat reiniciada.");
+    expect(store.getSession(cfg.groupJid)).toBeNull();
+  });
+
+  it("integração: /reset de NÃO-dono via AdminCommands REAL é recusado e a sessão permanece", async () => {
+    const cfg = makeConfigMultiChat();
+    const store = makeStore();
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const commands = new AdminCommands({
+      store,
+      waha: { listChats: async () => [] },
+      config: cfg,
+      resetSession: (chatJid) => hook.fn!(chatJid),
+    });
+    const hook: { fn?: (chatJid: string) => Promise<string> } = {};
+    const handle = startBridge({ config: cfg, store, adapter, opencode: oc.opencode, commands, logger: makeFakeLogger() });
+    hook.fn = handle.resetSession;
+
+    // mensagem normal cria a sessão
+    feed(msg({ chatJid: cfg.groupJid, senderJid: cfg.ownerJids[0]!, id: "n1", text: "olá" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    oc.resolvePrompt("oi");
+    expect(store.getSession(cfg.groupJid)?.sessionId).toBe("sess-1");
+
+    // não-dono manda /reset: recusado, sessão permanece
+    feed(msg({ chatJid: cfg.groupJid, senderJid: "777@lid", id: "n2", text: "/reset" }));
+    await vi.waitFor(() =>
+      expect(
+        // DENIED_REPLY chega ao chat (com marcador padrão do bridge)
+        // e a sessão NÃO é removida.
+        store.getSession(cfg.groupJid)?.sessionId,
+      ).toBe("sess-1"),
+    );
+    expect(oc.created).toHaveLength(1); // nenhuma sessão nova criada
+  });
+});
+
 describe("startBridge — contexto de reply no prompt (feat/quoted-context-reply)", () => {
   let tmpDir: string;
   beforeEach(() => {
@@ -1663,7 +1774,8 @@ describe("startBridge — prefixo de interlocutor no prompt (feat/prompt-interlo
   });
 
   const CHAT = "551188888888@s.whatsapp.net";
-  const PREFIXO_EDUARDA = "[Você está conversando com Eduarda.";
+  const PREFIXO_EDUARDA = '[IDENTIDADE DO INTERLOCUTOR: o nome do interlocutor é "Eduarda".';
+  const PROIBICAO_VICENTE = 'NÃO use nenhum outro nome — nem "Vicente", nem o nome do dono — mesmo que mensagens anteriores desta conversa usem outro nome: o histórico anterior pode estar desatualizado.]';
 
   /** Registra SEMPRE o chat individual (sem nome = registro com name NULL). */
   function makeStoreCom(nome?: string): BridgeStore {
@@ -1687,6 +1799,7 @@ describe("startBridge — prefixo de interlocutor no prompt (feat/prompt-interlo
     feed(msg({ chatJid: CHAT, senderJid: "559999999999@s.whatsapp.net", text: "oi, tudo bem?" }));
     await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
     expect(oc.prompts[0]!.text).toContain(PREFIXO_EDUARDA);
+    expect(oc.prompts[0]!.text).toContain(PROIBICAO_VICENTE);
     oc.resolvePrompt("tudo ótimo");
     await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
   });
@@ -1699,7 +1812,7 @@ describe("startBridge — prefixo de interlocutor no prompt (feat/prompt-interlo
     feed(msg({ chatJid: CHAT, senderJid: "559999999999@s.whatsapp.net", text: "quem é você?" }));
     await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
     expect(oc.prompts[0]!.text).toContain(
-      "[Você está conversando com um contato cujo nome não foi informado — trate-o sem nome e NÃO assuma que é o dono/Vicente.]",
+      "[IDENTIDADE DO INTERLOCUTOR: é um contato anônimo — o nome não foi informado. Trate-o sem nome e NÃO assuma que é o dono (Vicente), mesmo que mensagens anteriores sugiram isso: o histórico anterior pode estar desatualizado.]",
     );
     expect(findContactName).toHaveBeenCalledTimes(1);
     oc.resolvePrompt("sou o assistente");
@@ -1758,8 +1871,8 @@ describe("startBridge — prefixo de interlocutor no prompt (feat/prompt-interlo
     store.addChat(CHAT, "Eduarda Souza");
     feed(msg({ chatJid: CHAT, senderJid: "559999999999@s.whatsapp.net", text: "segunda" }));
     await vi.waitFor(() => expect(oc.prompts).toHaveLength(2));
-    expect(oc.prompts[1]!.text).toContain("[Você está conversando com Eduarda Souza.");
-    expect(oc.prompts[1]!.text).not.toContain("[Você está conversando com Eduarda.");
+    expect(oc.prompts[1]!.text).toContain('[IDENTIDADE DO INTERLOCUTOR: o nome do interlocutor é "Eduarda Souza".');
+    expect(oc.prompts[1]!.text).not.toContain('"Eduarda".');
     oc.resolvePrompt("ok");
     await vi.waitFor(() => expect(oc.prompts).toHaveLength(2));
   });
@@ -1775,8 +1888,8 @@ describe("startBridge — prefixo de interlocutor no prompt (feat/prompt-interlo
     expect(oc.prompts).toHaveLength(1);
     const text = oc.prompts[0]!.text;
     expect(text).toContain(PREFIXO_EDUARDA);
-    expect(text.indexOf("[Você está conversando com Eduarda")).toBeLessThan(text.indexOf("olha a imagem"));
-    expect(text.indexOf("[Você está conversando com Eduarda")).toBeLessThan(text.indexOf("[Arquivo anexado"));
+    expect(text.indexOf("[IDENTIDADE DO INTERLOCUTOR")).toBeLessThan(text.indexOf("olha a imagem"));
+    expect(text.indexOf("[IDENTIDADE DO INTERLOCUTOR")).toBeLessThan(text.indexOf("[Arquivo anexado"));
     oc.resolvePrompt("ok");
     await flush();
   });
@@ -1790,7 +1903,7 @@ describe("startBridge — prefixo de interlocutor no prompt (feat/prompt-interlo
     startBridge({ config: cfg, store: makeStoreCom(), adapter, opencode: oc.opencode });
     feed(msg({ chatJid: CHAT, senderJid: "559999999999@s.whatsapp.net", text: "oi" }));
     await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
-    expect(oc.prompts[0]!.text).toContain("[Você está conversando com Duda.");
+    expect(oc.prompts[0]!.text).toContain('[IDENTIDADE DO INTERLOCUTOR: o nome do interlocutor é "Duda".');
     expect(findContactName).toHaveBeenCalledTimes(1);
     oc.resolvePrompt("oi!");
     await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
@@ -1823,7 +1936,7 @@ describe("startBridge — prefixo de interlocutor no prompt (feat/prompt-interlo
     feed(msg({ chatJid: CHAT, senderJid: "559999999999@s.whatsapp.net", text: "oi" }));
     await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
     expect(oc.prompts[0]!.text).toContain(
-      "[Você está conversando com um contato cujo nome não foi informado — trate-o sem nome e NÃO assuma que é o dono/Vicente.]",
+      "[IDENTIDADE DO INTERLOCUTOR: é um contato anônimo — o nome não foi informado. Trate-o sem nome e NÃO assuma que é o dono (Vicente), mesmo que mensagens anteriores sugiram isso: o histórico anterior pode estar desatualizado.]",
     );
     oc.resolvePrompt("oi!");
     await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
@@ -1854,7 +1967,7 @@ describe("startBridge — prefixo de interlocutor no prompt (feat/prompt-interlo
     await flush();
     expect(oc.prompts).toHaveLength(3);
     expect(findContactName).toHaveBeenCalledTimes(2); // buscou de novo
-    expect(oc.prompts[2]!.text).toContain("[Você está conversando com Duda.");
+    expect(oc.prompts[2]!.text).toContain('[IDENTIDADE DO INTERLOCUTOR: o nome do interlocutor é "Duda".');
     oc.resolvePrompt("ok");
     await flush();
   });
