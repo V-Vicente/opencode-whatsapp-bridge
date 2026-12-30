@@ -230,3 +230,104 @@ describe("owner @lid e owners do store (fix chat-silencioso-owner-lid)", () => {
     store.close();
   });
 });
+
+describe("senderJid vazio em chat 1:1 (fix payload real WAHA)", () => {
+  let tmpDir: string;
+  let logger: ReturnType<typeof makeLogger>;
+
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "owner-lid-vazio-"));
+    logger = makeLogger();
+  });
+  afterEach(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  function makeAdapter() {
+    const sent: Array<{ chatJid: string; text: string }> = [];
+    let handler: ((m: InboundMessage) => void) | null = null;
+    const adapter: ChannelAdapter = {
+      start: vi.fn(async () => {}),
+      stop: vi.fn(async () => {}),
+      sendMessage: vi.fn(async (chatJid: string, text: string) => {
+        sent.push({ chatJid, text });
+      }),
+      onMessage(cb: (m: InboundMessage) => void) {
+        handler = cb;
+      },
+    };
+    return { adapter, sent, feed: (m: InboundMessage) => handler?.(m) };
+  }
+
+  function makeCommands() {
+    const cmds: string[] = [];
+    return {
+      cmds,
+      handleCommand: async (text: string) => {
+        cmds.push(text);
+        return { handled: true, reply: `ok:${text}` };
+      },
+    };
+  }
+
+  /** Payload REAL da WAHA em 1:1: sem `participant` → senderJid "" (journal
+   *  2026-12-30 15:30: `"senderJid":""`). O remetente em 1:1 É o próprio chat. */
+  it("regressão: senderJid vazio em 1:1 → dono com alias LID no store executa comando", async () => {
+    const store = new BridgeStore(join(tmpDir, `bridge-${Math.random().toString(36).slice(2)}.sqlite3`));
+    store.addChat(OWNER_LID, "Vicente", OWNER_PN);
+    store.setChatAccess(OWNER_LID, "chat");
+    store.addOwner(OWNER_LID); // alias já aprendido (1ª mensagem)
+    const { adapter, sent, feed } = makeAdapter();
+    const commands = makeCommands();
+    startBridge({
+      config: makeConfig(),
+      store,
+      adapter,
+      opencode: makeFakeOpencode(),
+      commands,
+      logger,
+    });
+
+    feed(
+      msg({
+        text: "/chat",
+        senderJid: "", // payload real da WAHA em 1:1 (sem participant)
+        chatJidAlt: `${OWNER_PN}@s.whatsapp.net`,
+      }),
+    );
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(commands.cmds).toContain("/chat");
+    store.close();
+  });
+
+  it("regressão: senderJid vazio + alias aprendido NA mensagem → comando executa", async () => {
+    const store = new BridgeStore(join(tmpDir, `bridge-${Math.random().toString(36).slice(2)}.sqlite3`));
+    store.addChat(OWNER_LID, "Vicente", OWNER_PN);
+    store.setChatAccess(OWNER_LID, "chat");
+    // SEM addOwner prévio: o alias tem que ser aprendido NESTA mensagem via
+    // chatJidAlt (learnOwnerLid) e o remetente efetivo é o chat 1:1.
+    const { adapter, sent, feed } = makeAdapter();
+    const commands = makeCommands();
+    startBridge({
+      config: makeConfig(),
+      store,
+      adapter,
+      opencode: makeFakeOpencode(),
+      commands,
+      logger,
+    });
+
+    feed(
+      msg({
+        text: "/chat",
+        senderJid: "",
+        chatJidAlt: `${OWNER_PN}@s.whatsapp.net`,
+      }),
+    );
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(commands.cmds).toContain("/chat");
+    expect(store.listOwners()).toContain(OWNER_LID);
+    store.close();
+  });
+});

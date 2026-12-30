@@ -1039,6 +1039,14 @@ export function startBridge(deps: {
       return;
     }
 
+    // Remetente EFETIVO (fix payload real WAHA em 1:1, journalctl 2026-12-30
+    // 15:30: `"senderJid":""`): em chat 1:1 o webhook NÃO traz `participant`,
+    // então senderJid chega VAZIO — isOwner("") nunca casa e o dono era
+    // tratado como chat-only ("comando descartado" em silêncio). Em 1:1 o
+    // remetente É o próprio chat; em grupo o participant sempre presente não
+    // muda nada (e um @g.us nunca casa com user-part de owner JID).
+    const sender = msg.senderJid !== "" ? msg.senderJid : msg.chatJid;
+
     // Log de inbound (W5/W6): depois do dedupe/eco (não duplica entrega dupla
     // do WAHA nem loga eco do próprio bot), antes dos filtros de chat/dono —
     // TODO inbound real entra no log. session_id é o mapeamento atual do chat
@@ -1077,7 +1085,7 @@ export function startBridge(deps: {
       // Qualquer OUTRO texto continua descartado: chat não autorizado NUNCA
       // vira canal de prompt.
       if (decision.reason === IGNORE_UNAUTHORIZED) {
-        const ownerHere = isOwner(msg.senderJid, ownerList()) || fromMeClass === "self-chat-owner";
+        const ownerHere = isOwner(sender, ownerList()) || fromMeClass === "self-chat-owner";
         if (ownerHere) {
           if (msg.text.startsWith("/")) {
             if (commands !== undefined) {
@@ -1086,7 +1094,7 @@ export function startBridge(deps: {
                 "comando do dono ao router (chat não registrado)",
               );
               void commands
-                .handleCommand(msg.text, { chatJid: msg.chatJid, senderJid: msg.senderJid, isOwner: true })
+                .handleCommand(msg.text, { chatJid: msg.chatJid, senderJid: sender, isOwner: true })
                 .then((result) => {
                   if (result.reply !== undefined && result.reply !== "") {
                     // Resposta do comando volta ao chat DE ORIGEM.
@@ -1131,7 +1139,7 @@ export function startBridge(deps: {
 
     // 3. Papéis. Dono = OWNER_JIDS (número OU LID) OU dono digitando no
     //    self-chat (fromMe sem id no cache de enviados).
-    const owner = isOwner(msg.senderJid, ownerList()) || fromMeClass === "self-chat-owner";
+    const owner = isOwner(sender, ownerList()) || fromMeClass === "self-chat-owner";
 
     // 4. Rate limit (janela fixa por minuto, GLOBAL — semântica mantida).
     if (!underRateLimit()) {
@@ -1197,6 +1205,8 @@ export function startBridge(deps: {
    *   - decisão solta (SIM/NÃO/SEMPRE…) → permissions.onOwnerMessage.
    */
   function handleOwnerMessage(msg: InboundMessage, isAutoChat: boolean): void {
+    // Mesmo fallback do handleMessage: em 1:1 sem participant, o remetente é o chat.
+    const sender = msg.senderJid !== "" ? msg.senderJid : msg.chatJid;
     const isDecision = parseDecision(msg.text) !== null;
     const pending = permissions?.hasPending?.() === true;
     if (permissions && pending && !msg.text.startsWith("/")) {
@@ -1210,7 +1220,7 @@ export function startBridge(deps: {
         void commands
           .handleCommand(msg.text, {
             chatJid: msg.chatJid,
-            senderJid: msg.senderJid,
+            senderJid: sender,
             isOwner: true,
             ...(isAutoChat ? { isAutoChat: true } : {}),
           })
