@@ -1443,3 +1443,200 @@ describe("fila por chat (perf/fila-por-chat)", () => {
   });
 
 });
+
+// ---- Fase A (feat/owner-commands-anywhere, adaptada ao ROUTER da main): ----
+// Em chat NÃO autorizado (router ignore reason "nao-autorizada"), o DONO pode
+// comando "/" (responde no chat de origem) e decisão de permissão pendente.
+// Prompt comum e broadcast/status continuam descartados — liberalização mínima
+// (decisão do Vicente; ADR 2026-12-29 em DevMemory).
+describe("dono em chat NÃO autorizado (Fase A — via router)", () => {
+  function makeStore(): BridgeStore {
+    return new BridgeStore(join(mkdtempSync(join(tmpdir(), "bridge-faseA2-")), "b.sqlite3"));
+  }
+  const UNKNOWN_CHAT = "5588776655@s.whatsapp.net"; // nem grupo-alvo, nem self, nem registrado
+  const OWNER = "559999999999@s.whatsapp.net";
+  const NOT_OWNER = "777@lid";
+
+  function unknownMsg(overrides: Partial<InboundMessage> = {}): InboundMessage {
+    return {
+      id: "u1",
+      chatJid: UNKNOWN_CHAT,
+      senderJid: OWNER,
+      fromMe: false,
+      text: "oi",
+      timestamp: Date.now(),
+      ...overrides,
+    };
+  }
+
+  it("(i) comando / de owner em chat não autorizado responde NO CHAT DE ORIGEM", async () => {
+    const cfg = makeConfigMultiChat();
+    const store = makeStore();
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const received: Array<{ text: string; ctx: unknown }> = [];
+    const commands = {
+      handleCommand: async (text: string, ctx: unknown) => {
+        received.push({ text, ctx });
+        return { handled: true, reply: "status: ok" };
+      },
+    };
+
+    startBridge({ config: cfg, store, adapter, opencode: oc.opencode, commands, logger: makeFakeLogger() });
+    feed(unknownMsg({ id: "u-cmd", text: "/status" }));
+
+    await vi.waitFor(() => expect(received).toHaveLength(1));
+    expect(received[0]?.text).toBe("/status");
+    // isOwner: true; SEM isAutoChat (chat não registrado não é console auto-chat)
+    expect(received[0]?.ctx).toMatchObject({ chatJid: UNKNOWN_CHAT, senderJid: OWNER, isOwner: true });
+    expect(received[0]?.ctx).not.toHaveProperty("isAutoChat", true);
+    await vi.waitFor(() =>
+      // sendTo aplica o marcador anti-eco — casa por inclusão do corpo.
+      expect(sent.some((s) => s.chatJid === UNKNOWN_CHAT && s.text.includes("status: ok"))).toBe(true),
+    );
+    expect(oc.prompts).toHaveLength(0); // comando nunca vira prompt
+  });
+
+  it("(ii) prompt (não-comando) de owner em chat não autorizado CONTINUA descartado", async () => {
+    const cfg = makeConfigMultiChat();
+    const store = makeStore();
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const logger = makeFakeLogger();
+    const cmds: string[] = [];
+    const commands = { handleCommand: async (text: string) => { cmds.push(text); return { handled: true }; } };
+
+    startBridge({ config: cfg, store, adapter, opencode: oc.opencode, commands, logger });
+    feed(unknownMsg({ id: "u-prompt", text: "listar arquivos" }));
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(oc.prompts).toHaveLength(0);
+    expect(oc.created).toHaveLength(0);
+    expect(cmds).toEqual([]);
+    expect(sent).toHaveLength(0);
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ chatJid: UNKNOWN_CHAT, reason: "nao-autorizada" }),
+      "mensagem descartada pelo router",
+    );
+  });
+
+  it("(iii) decisão SIM de owner em chat não autorizado com permissão pendente roteia a onOwnerMessage", async () => {
+    const cfg = makeConfigMultiChat();
+    const store = makeStore();
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const received: string[] = [];
+    const permissions = {
+      onPermissionAsked: async () => "once" as const,
+      onOwnerMessage: (t: string) => received.push(t),
+      hasPending: () => true,
+    };
+
+    startBridge({ config: cfg, store, adapter, opencode: oc.opencode, permissions, logger: makeFakeLogger() });
+    feed(unknownMsg({ id: "u-sim", text: "SIM" }));
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(received).toEqual(["SIM"]);
+    expect(oc.prompts).toHaveLength(0); // decisão não vira prompt de chat não autorizado
+    expect(sent).toHaveLength(0);
+  });
+
+  it("(iv) decisão em chat não autorizado SEM permissão pendente continua descartada", async () => {
+    const cfg = makeConfigMultiChat();
+    const store = makeStore();
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const received: string[] = [];
+    const permissions = {
+      onPermissionAsked: async () => "once" as const,
+      onOwnerMessage: (t: string) => received.push(t),
+      hasPending: () => false,
+    };
+
+    startBridge({ config: cfg, store, adapter, opencode: oc.opencode, permissions, logger: makeFakeLogger() });
+    feed(unknownMsg({ id: "u-sem", text: "SIM" }));
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(received).toEqual([]); // sem pendente: nada roteado
+    expect(oc.prompts).toHaveLength(0);
+    expect(sent).toHaveLength(0);
+  });
+
+  it("(iv-b) mensagem de NÃO-dono em chat não autorizado segue descartada (mesmo comando)", async () => {
+    const cfg = makeConfigMultiChat();
+    const store = makeStore();
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const logger = makeFakeLogger();
+    const cmds: string[] = [];
+    const received: string[] = [];
+    const commands = { handleCommand: async (text: string) => { cmds.push(text); return { handled: true }; } };
+    const permissions = {
+      onPermissionAsked: async () => "once" as const,
+      onOwnerMessage: (t: string) => received.push(t),
+      hasPending: () => true,
+    };
+
+    startBridge({ config: cfg, store, adapter, opencode: oc.opencode, commands, permissions, logger });
+    feed(unknownMsg({ id: "u-no", senderJid: NOT_OWNER, text: "/status" }));
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(cmds).toEqual([]);
+    expect(received).toEqual([]);
+    expect(oc.prompts).toHaveLength(0);
+    expect(sent).toHaveLength(0);
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ chatJid: UNKNOWN_CHAT, reason: "nao-autorizada" }),
+      "mensagem descartada pelo router",
+    );
+  });
+
+  it("(v) sem router de comandos, / de owner em chat não autorizado cai no permissions (paridade MVP)", async () => {
+    const cfg = makeConfigMultiChat();
+    const store = makeStore();
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const received: string[] = [];
+    const permissions = {
+      onPermissionAsked: async () => "once" as const,
+      onOwnerMessage: (t: string) => received.push(t),
+    };
+
+    startBridge({ config: cfg, store, adapter, opencode: oc.opencode, permissions, logger: makeFakeLogger() });
+    feed(unknownMsg({ id: "u-sl", text: "/status" }));
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(received).toEqual(["/status"]);
+    expect(oc.prompts).toHaveLength(0);
+  });
+
+  it("(vi) comando em @broadcast/@newsletter NÃO executa (router descarta broadcast mesmo para dono)", async () => {
+    const cfg = makeConfigMultiChat();
+    const store = makeStore();
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const logger = makeFakeLogger();
+    const cmds: string[] = [];
+    const received: string[] = [];
+    const commands = { handleCommand: async (text: string) => { cmds.push(text); return { handled: true, reply: "ok" }; } };
+    const permissions = {
+      onPermissionAsked: async () => "once" as const,
+      onOwnerMessage: (t: string) => received.push(t),
+      hasPending: () => true,
+    };
+
+    startBridge({ config: cfg, store, adapter, opencode: oc.opencode, commands, permissions, logger });
+    feed(unknownMsg({ id: "u-b1", chatJid: "status@broadcast", text: "/status" }));
+    feed(unknownMsg({ id: "u-b2", chatJid: "canal@newsletter", text: "SIM" }));
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(cmds).toEqual([]); // ruído nunca executa comando
+    expect(received).toEqual([]); // nem decisão
+    expect(sent).toHaveLength(0);
+    expect(oc.prompts).toHaveLength(0);
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ chatJid: "status@broadcast", reason: "broadcast/status" }),
+      "mensagem descartada pelo router",
+    );
+  });
+});

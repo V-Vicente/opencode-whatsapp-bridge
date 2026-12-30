@@ -794,7 +794,11 @@ export async function main(opts: {
     alwaysCheck: (action, resource) => store.findAlwaysRule(action, resource) !== undefined,
   });
   opencode.subscribe((ev) => {
-    void permissions.onPermissionAsked(ev).catch((err) =>
+    // Fase B (decisão do Vicente): o ciclo de permissão acontece no CHAT DE
+    // ORIGEM da sessão (mesma resolução do onIdleReply — findChatBySessionID).
+    // Sessão sem chat mapeado → undefined → handler cai no groupJid.
+    const originChat = store.findChatBySessionID(ev.sessionID);
+    void permissions.onPermissionAsked(ev, originChat).catch((err) =>
       logger.error({ err }, "falha no ciclo de permissão"),
     );
   });

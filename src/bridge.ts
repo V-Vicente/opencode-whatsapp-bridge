@@ -15,7 +15,7 @@ import type { Logger } from "pino";
 
 import { parseDecision } from "./decisions.js";
 import { RESPONSE_MARKER, isSelfChat, isSelfChatAny, withResponseMarker, type Config } from "./config.js";
-import { routeDecision } from "./router.js";
+import { IGNORE_UNAUTHORIZED, routeDecision } from "./router.js";
 import type { BridgeStore } from "./store.js";
 import { SentIds, classifyFromMe as classifyFromMeSentIds, type FromMeClass as SentFromMeClass } from "./sent-ids.js";
 import type { InboundMessage, PermissionDecision, PermissionEvent, PermissionMode } from "./types.js";
@@ -97,8 +97,13 @@ export interface ChannelAdapter {
 
 /** Módulo de permissões (implementado por permissions.ts, B4). */
 export interface PermissionHandler {
-  /** Chamada quando OpenCode emite permission.asked; resolve com a decisão humana ou "reject" no timeout. */
-  onPermissionAsked(ev: PermissionEvent): Promise<PermissionDecision>;
+  /**
+   * Chamada quando OpenCode emite permission.asked; resolve com a decisão
+   * humana ou "reject" no timeout. `chatJid` (opcional, Fase B) é o chat de
+   * ORIGEM da sessão — o ciclo inteiro acontece lá; undefined → fallback ao
+   * grupo. Parâmetro opcional para manter adapters/handlers antigos válidos.
+   */
+  onPermissionAsked(ev: PermissionEvent, chatJid?: string): Promise<PermissionDecision>;
   /** Chamada pelo bridge quando o dono manda mensagem que não é prompt comum (SIM/NÃO, "/..."). */
   onOwnerMessage(text: string): void;
   /**
@@ -764,6 +769,53 @@ export function startBridge(deps: {
       isSelfChat: (jid) => multiChat && isSelfChatAny(jid, [...botJids]),
     });
     if (decision.action === "ignore") {
+      // Fase A (feat/owner-commands-anywhere; decisão do Vicente): ONLY no
+      // reason "nao-autorizada", o DONO pode comando "/" (responde no chat
+      // de origem) e decisão de permissão pendente. Broadcast/status NUNCA
+      // liberaliza (ruído não executa comando nem resolve permissão).
+      // Qualquer OUTRO texto continua descartado: chat não autorizado NUNCA
+      // vira canal de prompt.
+      if (decision.reason === IGNORE_UNAUTHORIZED) {
+        const ownerHere = isOwner(msg.senderJid, ownerJids) || fromMeClass === "self-chat-owner";
+        if (ownerHere) {
+          if (msg.text.startsWith("/")) {
+            if (commands !== undefined) {
+              logger?.info(
+                { chatJid: msg.chatJid, texto: msg.text },
+                "comando do dono ao router (chat não registrado)",
+              );
+              void commands
+                .handleCommand(msg.text, { chatJid: msg.chatJid, senderJid: msg.senderJid, isOwner: true })
+                .then((result) => {
+                  if (result.reply !== undefined && result.reply !== "") {
+                    // Resposta do comando volta ao chat DE ORIGEM.
+                    return sendTo(msg.chatJid, result.reply);
+                  }
+                })
+                .catch((err: unknown) => {
+                  logger?.warn({ err, chatJid: msg.chatJid }, "falha ao executar comando do dono");
+                });
+              return;
+            }
+            // Sem router injetado: paridade MVP — "/" vai ao permissions
+            // (ciclo de permissão trata "/" como não-resposta).
+            logger?.info(
+              { chatJid: msg.chatJid, texto: msg.text },
+              "mensagem roteada a permissions (comando, chat não registrado)",
+            );
+            permissions?.onOwnerMessage(msg.text);
+            return;
+          }
+          if (permissions?.hasPending?.() === true && parseDecision(msg.text) !== null) {
+            logger?.info(
+              { chatJid: msg.chatJid, texto: msg.text },
+              "decisão do dono roteada a permissions (chat não registrado)",
+            );
+            permissions.onOwnerMessage(msg.text);
+            return;
+          }
+        }
+      }
       logger?.info(
         { chatJid: msg.chatJid, senderJid: msg.senderJid, reason: decision.reason },
         "mensagem descartada pelo router",

@@ -62,6 +62,13 @@ type Pending = {
   resolve: (decision: PermissionDecision) => void;
   done: boolean;
   timer: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * Fase B (decisão do Vicente): chat de ORIGEM da sessão que pediu a
+   * permissão (wiring resolve via store.findChatBySessionID). Pergunta,
+   * avisos e confirmação vão para cá; undefined → fallback groupJid
+   * (comportamento MVP preservado para sessão sem chat mapeado).
+   */
+  chatJid: string | undefined;
 };
 
 export class GroupPermissionHandler implements PermissionHandler {
@@ -98,9 +105,14 @@ export class GroupPermissionHandler implements PermissionHandler {
     this.respond = deps.respond;
   }
 
-  /** Pergunta no grupo e aguarda a decisão do dono (ou timeout → reject). */
-  onPermissionAsked(ev: PermissionEvent): Promise<PermissionDecision> {
-    const run = this.queue.then(() => this.askOne(ev));
+  /**
+   * Pergunta e aguarda a decisão do dono (ou timeout → reject). `chatJid`
+   * (opcional) é o chat de ORIGEM da sessão: todo o ciclo (pergunta, aviso
+   * de texto inválido, confirmação/timeout) acontece lá — não mais sempre
+   * no grupo. Sessão sem chat mapeado → undefined → fallback groupJid.
+   */
+  onPermissionAsked(ev: PermissionEvent, chatJid?: string): Promise<PermissionDecision> {
+    const run = this.queue.then(() => this.askOne(ev, chatJid));
     // A fila nunca pode ficar rejeitada — erros de envio não travam pendentes.
     this.queue = run.then(
       () => undefined,
@@ -109,7 +121,7 @@ export class GroupPermissionHandler implements PermissionHandler {
     return run;
   }
 
-  private async askOne(ev: PermissionEvent): Promise<PermissionDecision> {
+  private async askOne(ev: PermissionEvent, chatJid?: string): Promise<PermissionDecision> {
     // Regra SEMPRE do store casa (action+resource, mesmo glob do store):
     // auto-responde "always" SEM WhatsApp (ciclo 2, spike S2 — decidir aqui
     // é o que permite o modo ask sem ruleset não degradar a config do agente).
@@ -121,10 +133,10 @@ export class GroupPermissionHandler implements PermissionHandler {
       return "always";
     }
     const text = permissionQuestionText(ev, this.timeoutMs, this.botName);
-    await this.notify(text);
+    await this.notify(text, chatJid);
 
     return new Promise<PermissionDecision>((resolve) => {
-      const pending: Pending = { ev, resolve, done: false, timer: undefined };
+      const pending: Pending = { ev, resolve, done: false, timer: undefined, chatJid };
       this.pending = pending;
       pending.timer = setTimeout(() => {
         this.settle(pending, "reject", "⏱️ Timeout — permissão negada.");
@@ -165,7 +177,7 @@ export class GroupPermissionHandler implements PermissionHandler {
       return;
     } else {
       const seconds = Math.round(this.timeoutMs / 1000);
-      void this.notify(`Responda SIM, SEMPRE ou NÃO (${seconds}s).`).catch(() => {});
+      void this.notify(`Responda SIM, SEMPRE ou NÃO (${seconds}s).`, pending.chatJid).catch(() => {});
     }
   }
 
@@ -178,13 +190,18 @@ export class GroupPermissionHandler implements PermissionHandler {
 
     void (async () => {
       await this.respond(pending.ev.sessionID, pending.ev.permissionID, decision);
-      await this.notify(notice);
+      // Confirmação vai ao chat de ORIGEM do pendente (decisão Fase B).
+      await this.notify(notice, pending.chatJid);
     })()
       .catch(() => {})
       .finally(() => pending.resolve(decision));
   }
 
-  private async notify(text: string): Promise<void> {
-    await this.adapter.sendMessage(this.groupJid, text);
+  /**
+   * Destino por-mensagem: `chatJid` do pendente quando houver, senão o grupo
+   * (fallback MVP). Auto-aprovação por regra SEMPRE continua SEM WhatsApp.
+   */
+  private async notify(text: string, chatJid?: string): Promise<void> {
+    await this.adapter.sendMessage(chatJid ?? this.groupJid, text);
   }
 }

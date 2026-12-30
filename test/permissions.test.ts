@@ -364,3 +364,86 @@ describe("subagentes (originAgent) — pergunta indica QUEM pediu e responde no 
     expect(respond).toHaveBeenCalledWith("ses_filho", "p1", "reject");
   });
 });
+
+// ---- Fase B: ciclo de permissão no CHAT DE ORIGEM (chatJid por pendente) ----
+// Decisão do Vicente: pergunta/aviso/resultado vão ao chat onde a sessão nasceu
+// (store.findChatBySessionID no wiring); sem origem mapeada → fallback groupJid.
+describe("GroupPermissionHandler — chat de origem (chatJid por pendente)", () => {
+  const ORIGIN = "5511998877@s.whatsapp.net";
+
+  it("pergunta vai ao chatJid de origem (não ao grupo)", async () => {
+    const { handler, sent } = makeHarness();
+    void handler.onPermissionAsked(ev(), ORIGIN);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.chatJid).toBe(ORIGIN);
+    expect(sent[0]?.text).toContain("pede permissão");
+  });
+
+  it("sem chatJid de origem: fallback ao groupJid (comportamento atual preservado)", async () => {
+    const { handler, sent } = makeHarness();
+    void handler.onPermissionAsked(ev());
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.chatJid).toBe("1203630@g.us");
+  });
+
+  it("aviso de texto inválido vai ao chat de origem", async () => {
+    const { handler, sent } = makeHarness();
+    void handler.onPermissionAsked(ev(), ORIGIN);
+    await vi.advanceTimersByTimeAsync(1);
+    handler.onOwnerMessage("blz");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent.some((m) => m.chatJid === ORIGIN && m.text.includes("Responda SIM, SEMPRE ou NÃO"))).toBe(true);
+    expect(sent.every((m) => m.chatJid === ORIGIN)).toBe(true);
+  });
+
+  it.each([
+    ["SIM", "once", "✅ Aprovada — executando 1x."],
+    ["SEMPRE", "always", "✅ Aprovada sempre (até revogar)."],
+    ["NÃO", "reject", "❌ Permissão negada."],
+  ])("confirmação %s notifica no chat de origem", async (texto, decision, notice) => {
+    const { handler, respond, sent } = makeHarness();
+    const promise = handler.onPermissionAsked(ev(), ORIGIN);
+    await vi.advanceTimersByTimeAsync(1);
+    handler.onOwnerMessage(texto);
+    expect(await promise).toBe(decision);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(respond).toHaveBeenCalledWith("ses1", "p1", decision);
+    expect(sent.some((m) => m.chatJid === ORIGIN && m.text.includes(notice))).toBe(true);
+    expect(sent.every((m) => m.chatJid === ORIGIN)).toBe(true);
+  });
+
+  it("timeout notifica no chat de origem", async () => {
+    const { handler, sent } = makeHarness({ timeoutMs: 100 });
+    void handler.onPermissionAsked(ev(), ORIGIN);
+    await vi.advanceTimersByTimeAsync(101);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent.some((m) => m.chatJid === ORIGIN && m.text.includes("⏱️ Timeout"))).toBe(true);
+  });
+
+  it("FIFO: cada pendente guarda o PRÓPRIO chatJid (segunda pergunta em chat diferente)", async () => {
+    const { handler, sent } = makeHarness();
+    const p1 = handler.onPermissionAsked(ev({ permissionID: "p1" }), ORIGIN);
+    await vi.advanceTimersByTimeAsync(1);
+    handler.onOwnerMessage("SIM");
+    expect(await p1).toBe("once");
+    await vi.advanceTimersByTimeAsync(1); // deixa a 2ª pergunta da fila enviar
+    const OUTRO = "5533445566@s.whatsapp.net";
+    const p2 = handler.onPermissionAsked(ev({ permissionID: "p2" }), OUTRO);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent.filter((m) => m.chatJid === OUTRO)).toHaveLength(1);
+    handler.onOwnerMessage("NÃO");
+    expect(await p2).toBe("reject");
+  });
+
+  it("auto-aprovação por regra SEMPRE continua SEM WhatsApp (inalterada)", async () => {
+    const { handler, respond, adapter } = makeHarness({
+      alwaysCheck: () => true,
+    });
+    const promise = handler.onPermissionAsked(ev(), ORIGIN);
+    expect(await promise).toBe("always");
+    expect(adapter.sendMessage).not.toHaveBeenCalled();
+    expect(respond).toHaveBeenCalledWith("ses1", "p1", "always");
+  });
+});

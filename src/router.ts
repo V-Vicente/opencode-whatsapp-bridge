@@ -25,8 +25,14 @@ export type RouteDecision =
   | { action: "prompt"; access: ChatAccess }     // vai p/ sessão do agente
   | { action: "ignore"; reason: string };        // log, sem reply
 
-const IGNORE_UNAUTHORIZED = "nao-autorizada";
-const IGNORE_BROADCAST = "broadcast/status";
+/**
+ * Reasons de ignore EXPORTADOS (feat/owner-commands-anywhere): o bridge
+ * compara o reason sem magic string. IGNORE_UNAUTHORIZED habilita a
+ * liberalização Fase A (comando/decisão do DONO em chat não autorizado);
+ * IGNORE_BROADCAST NUNCA liberaliza (ruído não executa comando).
+ */
+export const IGNORE_UNAUTHORIZED = "nao-autorizada";
+export const IGNORE_BROADCAST = "broadcast/status";
 
 /**
  * broadcast/status/newsletter → nunca roteia (ambos os modos).
