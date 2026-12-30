@@ -487,6 +487,48 @@ export function startBridge(deps: {
   const STILL_PROCESSING_TEXT = "⏳ Ainda processando, te retorno em seguida.";
   const PROCESSING_NOTICE_MS = 15_000;
 
+  // ---- Prefixo de interlocutor (feat/prompt-interlocutor) ----
+  //
+  // O prompt da sessão precisa dizer com QUEM o agente está falando (caso
+  // real: agente chamou a Eduarda de "Vicente"). Enriquecimento por PROMPT
+  // (sem sessão nova, sem API de session), lido do store NA HORA do envio.
+  //
+  // Prioridade do nome (T3): 1) store (getChatName); 2) pushname da WAHA
+  // (adapter.findContactName — reutilizado, cache TTL CURTO); 3) nenhum →
+  // instrução neutra EXPLÍCITA (o agente não herda o nome do dono por
+  // default). Grupos (@g.us) e self-chat do dono NUNCA recebem instrução
+  // (exclusões do T2 vencem — não inventar nome pro dono).
+  const INTERLOCUTOR_PREFIX = (nome: string): string =>
+    `[Você está conversando com ${nome}. Dirija-se a ele/ela pelo nome.]\n\n`;
+  const INTERLOCUTOR_NEUTRAL_PREFIX =
+    "[Você está conversando com um contato cujo nome não foi informado — trate-o sem nome e NÃO assuma que é o dono/Vicente.]\n\n";
+  /** TTL curto do cache de pushname (nunca infinito; nome novo aparece em ≤5min). */
+  const CONTACT_NAME_CACHE_TTL_MS = 5 * 60 * 1000;
+  const contactNameCache = new Map<string, { name: string | undefined; at: number }>();
+
+  async function interlocutorPrefixFor(chatJid: string): Promise<string> {
+    if (chatJid.endsWith("@g.us")) return ""; // grupos: nunca prefixo (T2.3)
+    if (multiChat && isSelfChatAny(chatJid, [...botJids])) return ""; // owner/self-chat: nunca (T2.5)
+    const registered = store.getChatName(chatJid);
+    if (registered !== undefined) return INTERLOCUTOR_PREFIX(registered);
+    // Fallback T3: pushname da WAHA, com cache TTL curto (não busca para
+    // chats que já têm nome no store). Erro de rede → degrada a neutro,
+    // NUNCA derruba o envio do prompt.
+    const cached = contactNameCache.get(chatJid);
+    if (cached !== undefined && Date.now() - cached.at < CONTACT_NAME_CACHE_TTL_MS) {
+      return cached.name !== undefined ? INTERLOCUTOR_PREFIX(cached.name) : INTERLOCUTOR_NEUTRAL_PREFIX;
+    }
+    let name: string | undefined;
+    try {
+      name = await adapter.findContactName?.(chatJid);
+    } catch (err) {
+      logger?.warn({ err, chatJid }, "falha ao buscar nome do contato na WAHA (prompt segue com instrução neutra)");
+      name = undefined;
+    }
+    contactNameCache.set(chatJid, { name, at: Date.now() });
+    return name !== undefined ? INTERLOCUTOR_PREFIX(name) : INTERLOCUTOR_NEUTRAL_PREFIX;
+  }
+
   /**
    * Contexto de reply (feat/quoted-context-reply): prefixo textual do prompt
    * quando a mensagem do dono é RESPOSTA a outra mensagem. A mídia citada
@@ -518,8 +560,10 @@ export function startBridge(deps: {
    * Falha tipada → fallback com mensagem clara (nunca silêncio).
    */
   async function prepareMedia(msg: InboundMessage): Promise<PreparedPrompt | null> {
+    // Ordem do prompt: interlocutor → quoted-context → mensagem (T2.1).
+    const interlocutorPrefix = await interlocutorPrefixFor(msg.chatJid);
     const quotedPrefix = msg.quoted !== undefined ? quotedPromptPrefix(msg.quoted) : "";
-    if (msg.media === undefined) return { kind: "text", text: quotedPrefix + msg.text };
+    if (msg.media === undefined) return { kind: "text", text: interlocutorPrefix + quotedPrefix + msg.text };
     if (media === undefined) {
       logger?.warn({ chatJid: msg.chatJid, id: msg.id }, "mídia recebida sem serviço de mídia configurado");
       await sendTo(msg.chatJid, mediaFallbackMessage("disabled"));
@@ -534,7 +578,7 @@ export function startBridge(deps: {
       return {
         kind: "media",
         attachment,
-        promptText: quotedPrefix + msg.text + mediaPromptAddendum(attachment),
+        promptText: interlocutorPrefix + quotedPrefix + msg.text + mediaPromptAddendum(attachment),
       };
     } catch (err) {
       if (err instanceof MediaTooLargeError) {

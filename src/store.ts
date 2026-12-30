@@ -188,6 +188,20 @@ export class BridgeStore {
     return info.changes > 0;
   }
 
+  /**
+   * Nome registrado do chat (feat/prompt-interlocutor T1) — lido NA HORA da
+   * chamada (sem cache): re-/add-chat com outro nome já vale no próximo
+   * prompt. Defensivo como getChatPersonaKey: desconhecido/NULL/branco →
+   * undefined (prompt neutro).
+   */
+  getChatName(chatJid: string): string | undefined {
+    const row = this.db.prepare("SELECT name FROM chats WHERE chat_jid = ?").get(chatJid) as
+      | { name: string | null }
+      | undefined;
+    const name = row?.name?.trim();
+    return name !== undefined && name !== "" ? name : undefined;
+  }
+
   /** Chave da persona (telefone canônico) da linha; undefined p/ grupo/legado. */
   getChatPersonaKey(chatJid: string): string | undefined {
     const row = this.db.prepare("SELECT persona_key FROM chats WHERE chat_jid = ?").get(chatJid) as

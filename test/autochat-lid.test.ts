@@ -171,7 +171,8 @@ describe("auto-chat do bot casa @lid e @c.us (fix E2E G2)", () => {
       }),
     );
     await vi.waitFor(() => expect(oc.prompts).toHaveLength(1), { timeout: 2000 });
-    expect(oc.prompts[0]?.text).toBe("oi, tudo bem?");
+    // Prompt ganha prefixo de interlocutor do chat registrado (feat/prompt-interlocutor)
+    expect(oc.prompts[0]?.text).toContain("oi, tudo bem?");
     expect(store.listAuthorizedChats()).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ chatJid: lid, kind: "chat", name: "Eduarda", access: "chat" }),

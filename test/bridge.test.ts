@@ -743,7 +743,10 @@ describe("roteamento multi-chat (startBridge)", () => {
     await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
     expect(cmds).toEqual([]); // comando nunca roda em chat-only
     expect(permissionsReceived).toEqual([]); // decisão de não-dono nunca resolve
-    expect(oc.prompts[0]?.text).toBe("SIM"); // "SIM" de chat-only vira prompt comum
+    // "SIM" de chat-only vira prompt comum — com o prefixo de interlocutor
+    // do chat registrado (feat/prompt-interlocutor: TODO prompt individual
+    // individual ganha instrução de identidade).
+    expect(oc.prompts[0]?.text).toContain("SIM");
     expect(oc.prompts.some((p) => p.text === "/status")).toBe(false); // "/" é descartado
     oc.resolvePrompt("ok");
     await vi.waitFor(() => expect(sent.some((s) => s.chatJid === REGISTERED)).toBe(true));
@@ -1638,5 +1641,221 @@ describe("dono em chat NÃO autorizado (Fase A — via router)", () => {
       expect.objectContaining({ chatJid: "status@broadcast", reason: "broadcast/status" }),
       "mensagem descartada pelo router",
     );
+  });
+});
+
+// ---- Prefixo de interlocutor no prompt (feat/prompt-interlocutor) ----
+//
+// T2: chat individual registrado COM nome → prefixo no prompt, lido do store
+// NA HORA do envio. Grupos e self-chat do dono NUNCA recebem prefixo.
+// T3: sem nome no store → fallback ao pushname da WAHA (cache TTL curto;
+// falha de rede degrada sem derrubar o envio). Refinamento: quando não há
+// nome em lugar nenhum, prompt de identidade neutro EXPLÍCITO (o agente não
+// pode herdar o nome do dono por default).
+describe("startBridge — prefixo de interlocutor no prompt (feat/prompt-interlocutor)", () => {
+  let tmpDir: string;
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "bridge-interlocutor-test-"));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  const CHAT = "551188888888@s.whatsapp.net";
+  const PREFIXO_EDUARDA = "[Você está conversando com Eduarda.";
+
+  /** Registra SEMPRE o chat individual (sem nome = registro com name NULL). */
+  function makeStoreCom(nome?: string): BridgeStore {
+    const store = new BridgeStore(join(tmpDir, "bridge.sqlite3"));
+    store.addChat(CHAT, nome);
+    return store;
+  }
+
+  function adapterComPushname(name: string | undefined) {
+    const { adapter, feed } = makeFakeAdapter();
+    const findContactName = vi.fn(async () => name);
+    const comFn = Object.assign(adapter, { findContactName });
+    return { adapter: comFn as ChannelAdapter, feed, findContactName };
+  }
+
+  it("chat individual registrado com nome: prompt contém prefixo de interlocutor", async () => {
+    const cfg = makeConfig({ BOT_JID: "559999999999@s.whatsapp.net" });
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    startBridge({ config: cfg, store: makeStoreCom("Eduarda"), adapter, opencode: oc.opencode });
+    feed(msg({ chatJid: CHAT, senderJid: "559999999999@s.whatsapp.net", text: "oi, tudo bem?" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(oc.prompts[0]!.text).toContain(PREFIXO_EDUARDA);
+    oc.resolvePrompt("tudo ótimo");
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+  });
+
+  it("sem nome em lugar nenhum: prompt NEUTRO EXPLÍCITO (não herda o nome do dono)", async () => {
+    const cfg = makeConfig({ BOT_JID: "559999999999@s.whatsapp.net" });
+    const { adapter, feed, findContactName } = adapterComPushname(undefined);
+    const oc = makeFakeOpencode();
+    startBridge({ config: cfg, store: makeStoreCom(), adapter, opencode: oc.opencode });
+    feed(msg({ chatJid: CHAT, senderJid: "559999999999@s.whatsapp.net", text: "quem é você?" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(oc.prompts[0]!.text).toContain(
+      "[Você está conversando com um contato cujo nome não foi informado — trate-o sem nome e NÃO assuma que é o dono/Vicente.]",
+    );
+    expect(findContactName).toHaveBeenCalledTimes(1);
+    oc.resolvePrompt("sou o assistente");
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+  });
+
+  it("grupo-alvo com nome registrado: NENHUMA instrução de identidade", async () => {
+    const cfg = makeConfig({ BOT_JID: "559999999999@s.whatsapp.net" });
+    const { adapter, feed, findContactName } = adapterComPushname("Grupo IA");
+    const oc = makeFakeOpencode();
+    startBridge({ config: cfg, store: makeStoreCom(), adapter, opencode: oc.opencode });
+    feed(msg({ text: "listar arquivos" })); // chatJid padrão = grupo-alvo
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(oc.prompts[0]!.text).toBe("listar arquivos");
+    expect(findContactName).not.toHaveBeenCalled();
+    oc.resolvePrompt("ok");
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+  });
+
+  it("self-chat do dono com registro: NENHUMA instrução de identidade", async () => {
+    const cfg = makeConfig({ BOT_JID: "559999999999@s.whatsapp.net" });
+    const { adapter, feed, findContactName } = adapterComPushname("Vicente");
+    const oc = makeFakeOpencode();
+    startBridge({
+      config: cfg,
+      store: makeStoreCom("Vicente"),
+      adapter,
+      opencode: oc.opencode,
+      sentIds: new SentIds(),
+    });
+    feed(
+      msg({
+        chatJid: "559999999999@s.whatsapp.net",
+        senderJid: "559999999999@s.whatsapp.net",
+        fromMe: false,
+        text: "status do servidor?",
+      }),
+    );
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(oc.prompts[0]!.text).toBe("status do servidor?");
+    expect(findContactName).not.toHaveBeenCalled();
+    oc.resolvePrompt("ok");
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+  });
+
+  it("nome mudou via re-add-chat: o PRÓXIMO prompt já usa o nome novo", async () => {
+    const cfg = makeConfig({ BOT_JID: "559999999999@s.whatsapp.net" });
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const store = makeStoreCom("Eduarda");
+    startBridge({ config: cfg, store, adapter, opencode: oc.opencode });
+    feed(msg({ chatJid: CHAT, senderJid: "559999999999@s.whatsapp.net", text: "primeira" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(oc.prompts[0]!.text).toContain(PREFIXO_EDUARDA);
+    oc.resolvePrompt("ok");
+    store.addChat(CHAT, "Eduarda Souza");
+    feed(msg({ chatJid: CHAT, senderJid: "559999999999@s.whatsapp.net", text: "segunda" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(2));
+    expect(oc.prompts[1]!.text).toContain("[Você está conversando com Eduarda Souza.");
+    expect(oc.prompts[1]!.text).not.toContain("[Você está conversando com Eduarda.");
+    oc.resolvePrompt("ok");
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(2));
+  });
+
+  it("caminho de MÍDIA também recebe o prefixo (antes do texto e do addendum)", async () => {
+    const cfg = makeConfig({ BOT_JID: "559999999999@s.whatsapp.net" });
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const media = makeMediaService();
+    startBridge({ config: cfg, store: makeStoreCom("Eduarda"), adapter, opencode: oc.opencode, media, sentIds: new SentIds() });
+    feed(mediaMsg({ chatJid: CHAT, senderJid: "559999999999@s.whatsapp.net" }));
+    await flush();
+    expect(oc.prompts).toHaveLength(1);
+    const text = oc.prompts[0]!.text;
+    expect(text).toContain(PREFIXO_EDUARDA);
+    expect(text.indexOf("[Você está conversando com Eduarda")).toBeLessThan(text.indexOf("olha a imagem"));
+    expect(text.indexOf("[Você está conversando com Eduarda")).toBeLessThan(text.indexOf("[Arquivo anexado"));
+    oc.resolvePrompt("ok");
+    await flush();
+  });
+
+  // ---- T3: fallback ao pushname da WAHA ----
+
+  it("sem nome no store + pushname disponível: prompt usa o pushname", async () => {
+    const cfg = makeConfig({ BOT_JID: "559999999999@s.whatsapp.net" });
+    const { adapter, feed, findContactName } = adapterComPushname("Duda");
+    const oc = makeFakeOpencode();
+    startBridge({ config: cfg, store: makeStoreCom(), adapter, opencode: oc.opencode });
+    feed(msg({ chatJid: CHAT, senderJid: "559999999999@s.whatsapp.net", text: "oi" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(oc.prompts[0]!.text).toContain("[Você está conversando com Duda.");
+    expect(findContactName).toHaveBeenCalledTimes(1);
+    oc.resolvePrompt("oi!");
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+  });
+
+  it("nome no store vence: WAHA não é chamada", async () => {
+    const cfg = makeConfig({ BOT_JID: "559999999999@s.whatsapp.net" });
+    const { adapter, feed, findContactName } = adapterComPushname("Duda");
+    const oc = makeFakeOpencode();
+    startBridge({ config: cfg, store: makeStoreCom("Eduarda"), adapter, opencode: oc.opencode });
+    feed(msg({ chatJid: CHAT, senderJid: "559999999999@s.whatsapp.net", text: "oi" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(oc.prompts[0]!.text).toContain(PREFIXO_EDUARDA);
+    expect(findContactName).not.toHaveBeenCalled();
+    oc.resolvePrompt("oi!");
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+  });
+
+  it("erro da WAHA no pushname: prompt parte mesmo assim com instrução neutra explícita", async () => {
+    const cfg = makeConfig({ BOT_JID: "559999999999@s.whatsapp.net" });
+    const { adapter, feed } = makeFakeAdapter();
+    const comErro = Object.assign(adapter, {
+      findContactName: vi.fn(async () => {
+        throw new Error("WAHA down");
+      }),
+    }) as ChannelAdapter;
+    const oc = makeFakeOpencode();
+    const logger = makeFakeLogger();
+    startBridge({ config: cfg, store: makeStoreCom(), adapter: comErro, opencode: oc.opencode, logger });
+    feed(msg({ chatJid: CHAT, senderJid: "559999999999@s.whatsapp.net", text: "oi" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    expect(oc.prompts[0]!.text).toContain(
+      "[Você está conversando com um contato cujo nome não foi informado — trate-o sem nome e NÃO assuma que é o dono/Vicente.]",
+    );
+    oc.resolvePrompt("oi!");
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+  });
+
+  it("cache TTL: 2ª mensagem dentro do TTL não refaz a busca; após o TTL, refaz", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = Date.now();
+    const cfg = makeConfig({ BOT_JID: "559999999999@s.whatsapp.net" });
+    const { adapter, feed, findContactName } = adapterComPushname("Duda");
+    const oc = makeFakeOpencode();
+    startBridge({ config: cfg, store: makeStoreCom(), adapter, opencode: oc.opencode });
+    feed(msg({ id: "m1", chatJid: CHAT, senderJid: "559999999999@s.whatsapp.net", text: "um" }));
+    await flush();
+    expect(oc.prompts).toHaveLength(1);
+    oc.resolvePrompt("ok");
+    await flush();
+
+    feed(msg({ id: "m2", chatJid: CHAT, senderJid: "559999999999@s.whatsapp.net", text: "dois" }));
+    await flush();
+    expect(oc.prompts).toHaveLength(2);
+    expect(findContactName).toHaveBeenCalledTimes(1); // cache hit dentro do TTL
+    oc.resolvePrompt("ok");
+    await flush();
+
+    vi.setSystemTime(t0 + 6 * 60 * 1000); // TTL de 5 min expirado
+    feed(msg({ id: "m3", chatJid: CHAT, senderJid: "559999999999@s.whatsapp.net", text: "três" }));
+    await flush();
+    expect(oc.prompts).toHaveLength(3);
+    expect(findContactName).toHaveBeenCalledTimes(2); // buscou de novo
+    expect(oc.prompts[2]!.text).toContain("[Você está conversando com Duda.");
+    oc.resolvePrompt("ok");
+    await flush();
   });
 });

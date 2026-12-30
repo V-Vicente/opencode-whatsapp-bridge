@@ -460,3 +460,38 @@ describe("blacklist LID (feat/lid-autochat, S1)", () => {
     store2.close();
   });
 });
+
+describe("BridgeStore.getChatName (feat/prompt-interlocutor T1)", () => {
+  let tmpDir: string;
+  beforeEach(() => {
+    tmpDir = mkdtempSync(path.join(tmpdir(), "store-getchatname-test-"));
+  });
+  afterEach(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("retorna o nome do chat registrado", () => {
+    const store = new BridgeStore(path.join(tmpDir, "store.sqlite3"));
+    store.addChat("5511999999999@s.whatsapp.net", "Eduarda");
+    expect(store.getChatName("5511999999999@s.whatsapp.net")).toBe("Eduarda");
+    store.close();
+  });
+
+  it("retorna undefined para chat desconhecido, sem nome ou nome vazio", () => {
+    const store = new BridgeStore(path.join(tmpDir, "store.sqlite3"));
+    expect(store.getChatName("111@s.whatsapp.net")).toBe(undefined);
+    store.addChat("222@s.whatsapp.net"); // sem nome
+    expect(store.getChatName("222@s.whatsapp.net")).toBe(undefined);
+    store.addChat("333@s.whatsapp.net", "   "); // nome em branco → defensivo
+    expect(store.getChatName("333@s.whatsapp.net")).toBe(undefined);
+    store.close();
+  });
+
+  it("re-add com outro nome atualiza a leitura (leitura na hora do envio)", () => {
+    const store = new BridgeStore(path.join(tmpDir, "store.sqlite3"));
+    store.addChat("5511999999999@s.whatsapp.net", "Eduarda");
+    store.addChat("5511999999999@s.whatsapp.net", "Eduarda Souza");
+    expect(store.getChatName("5511999999999@s.whatsapp.net")).toBe("Eduarda Souza");
+    store.close();
+  });
+});

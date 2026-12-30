@@ -126,7 +126,9 @@ describe("auto-atendimento LID no bridge (feat/lid-autochat)", () => {
 
     feed(msg({ id: "m1", text: "olá" }));
     await vi.waitFor(() => expect(prompts).toHaveLength(1));
-    expect(prompts[0]).toMatchObject({ sessionID: "sess-1", text: "olá" });
+    // Prompt ganha prefixo de interlocutor do chat registrado (feat/prompt-interlocutor)
+    expect(prompts[0]).toMatchObject({ sessionID: "sess-1" });
+    expect(prompts[0]?.text).toContain("olá");
     // chat do LID criado com name/persona/access copiados do chat do PN
     // S6: nasce 'chat' MESMO com o chat do PN promovido a full? aqui o PN
     // estava 'chat' — nome e personaKey copiados, access default 'chat'.
