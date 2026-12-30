@@ -142,6 +142,18 @@ export function textPartFromEvent(ev: RawEvent): TextPartData | undefined {
  * sem parts). Contrato capturado em produção 2026-12-18 contra 2.4.4:
  * NÃO existem message.part.updated nem session.idle nesse stream.
  */
+/** Entrega do listener persistente de idle (contrato com o bridge, 2026-12-30). */
+export type IdleReply = {
+  /** Sessão que PRODUZIU o texto (pode ser subagente fora de ownSessions). */
+  sessionID: string;
+  /** Sessão própria RAIZ na árvore de parentID (lookup no store parte dela). */
+  rootSessionID: string;
+  /** Texto final concatenado (partes por ordinal). */
+  text: string;
+  /** Nome do subagente (presente só quando sessionID é descendente). */
+  agent?: string;
+};
+
 export class OpencodeHttpClient implements OpenCodeClient {
   private readonly base: string;
   private readonly authorization: string | undefined;
@@ -161,12 +173,24 @@ export class OpencodeHttpClient implements OpenCodeClient {
   private readonly originCache = new Map<string, { rootSessionID: string; agent?: string } | undefined>();
   /** Sessões com prompt ATIVO (listener temporário de prompt() cuidando do ciclo). */
   private readonly activePrompts = new Set<string>();
+  /**
+   * Execuções em andamento (session.execution.started sem o correspondente
+   * succeeded/failed/interrupted) — base de hasActiveDescendants(). Chave:
+   * sessionID (próprio ou descendente); rootSessionID é preenchido quando a
+   * resolveSessionOrigin (async) vincula o descendente à raiz própria.
+   */
+  private readonly activeExecutions = new Map<
+    string,
+    { startedAt: number; rootSessionID?: string }
+  >();
+  /** TTL de um registro de activeExecutions (não vazar memória). */
+  private readonly descendantTtlMs: number;
 
   constructor(
     private readonly baseUrl: string,
     auth?: { username?: string; password?: string },
     private readonly fetchImpl: typeof fetch = fetch,
-    opts: { reconnectMs?: number | null; promptTimeoutMs?: number; directory?: string } = {},
+    opts: { reconnectMs?: number | null; promptTimeoutMs?: number; directory?: string; descendantTtlMs?: number } = {},
   ) {
     this.base = baseUrl.replace(/\/+$/, "");
     const username = auth?.username;
@@ -178,6 +202,10 @@ export class OpencodeHttpClient implements OpenCodeClient {
     this.reconnectMs = opts.reconnectMs ?? null;
     this.promptTimeoutMs = opts.promptTimeoutMs ?? 120_000;
     this.directory = opts.directory;
+    this.descendantTtlMs = opts.descendantTtlMs ?? 30 * 60_000;
+    // Rastreio de execuções (hasActiveDescendants): listener persistente no
+    // fan-out — só produz efeito quando o stream SSE está aberto.
+    this.listeners.add((ev) => this.trackExecutionEvent(ev));
   }
 
   private headers(): Record<string, string> {
@@ -330,22 +358,35 @@ export class OpencodeHttpClient implements OpenCodeClient {
    * prompt() já não tem listener — sem isso o texto vai para o vácuo e o
    * dono nunca recebe no WhatsApp (bug de produção 2026-12-18).
    *
-   * Para sessões em ownSessions SEM prompt ativo: acumula session.text.ended
-   * (mesma lógica do prompt: texto FINAL por parte, ordenado por ordinal) e,
-   * ao chegar session.execution.succeeded/failed/interrupted, chama
-   * cb(sessionID, textoJunto) se houver texto não-vazio e limpa o acumulado.
-   * Eventos de sessão com prompt ativo ou fora de ownSessions são ignorados.
+   * Acumula session.text.ended (texto FINAL por parte, ordenado por ordinal)
+   * de sessões SEM prompt ativo — PRÓPRIAS e também DESCONHECIDAS (bug
+   * 2026-12-30: o PAI termina idle antes do FILHO; a sessão do subagente não
+   * está em ownSessions e seu ciclo inteiro era descartado no filtro).
+   *
+   * Ao chegar session.execution.succeeded/failed/interrupted:
+   * - Sessão própria → cb({sessionID, rootSessionID: sessionID, text}).
+   * - Sessão desconhecida → resolve a origem via resolveSessionOrigin (async,
+   *   cacheada); se a cadeia sobe até sessão própria, entrega com a ROOT e o
+   *   `agent` do subagente; se não (CLI de terceiros), descarta COM LOG.
+   *   O snapshot do texto é tomado ANTES do await — eventos que chegarem
+   *   durante a resolução iniciam um novo ciclo para a sessão.
+   * Sessões com prompt ativo são ignoradas (listener temporário de prompt()
+   * é o responsável — sem duplicação).
+   *
+   * Assinatura do callback (contrato com o bridge, 2026-12-30):
+   * `{sessionID, rootSessionID, text, agent?}` — `sessionID` é a sessão que
+   * PRODUZIU o texto (pode ser o filho), `rootSessionID` é a sessão própria
+   * raiz (lookup no store), `agent` é o subagente (presente só para filho).
    */
-  onIdleReply(cb: (sessionID: string, text: string) => void): void {
+  onIdleReply(cb: (reply: IdleReply) => void): void {
     this.ensureEventStream();
     // Partes de texto acumuladas por sessão (sessionID → (msgID:ordinal → parte)).
     const idleTexts = new Map<string, Map<string, TextPartData>>();
     this.listeners.add((ev) => {
       const sid = sessionIDFromEvent(ev);
       if (sid === "") return;
-      // Filtro do stream global: só sessões próprias; com prompt ATIVO o
-      // listener temporário de prompt() é o responsável (sem duplicação).
-      if (!this.isOwnSession(sid) || this.activePrompts.has(sid)) return;
+      // Com prompt ATIVO o listener temporário de prompt() é o responsável.
+      if (this.activePrompts.has(sid)) return;
       if (ev.type === "session.text.ended") {
         const t = textPartFromEvent(ev);
         if (t) {
@@ -365,7 +406,7 @@ export class OpencodeHttpClient implements OpenCodeClient {
       ) {
         return;
       }
-      // Fim do ciclo idle: entrega se houver texto, SEMPRE limpa o acumulado.
+      // Fim do ciclo idle: snapshot do texto, SEMPRE limpa o acumulado.
       const parts = idleTexts.get(sid);
       idleTexts.delete(sid);
       const text = (parts === undefined ? [] : [...parts.values()])
@@ -374,7 +415,29 @@ export class OpencodeHttpClient implements OpenCodeClient {
         .map((t) => t.text)
         .join("\n")
         .trim();
-      if (text !== "") cb(sid, text);
+      if (this.isOwnSession(sid)) {
+        if (text !== "") cb({ sessionID: sid, rootSessionID: sid, text });
+        return;
+      }
+      // Sessão desconhecida: pode ser subagente (cadeia sobe até a nossa).
+      void this.resolveSessionOrigin(sid).then((origin) => {
+        if (origin === undefined) {
+          console.info(
+            `retorno idle da sessão ${sid} descartado: fora da árvore de sessões do bridge (CLI local ou sessão de terceiros)`,
+          );
+          return;
+        }
+        if (text !== "") {
+          cb({
+            sessionID: sid,
+            rootSessionID: origin.rootSessionID,
+            text,
+            ...(origin.agent !== undefined ? { agent: origin.agent } : {}),
+          });
+        }
+      }).catch((err) => {
+        console.error(`falha ao resolver origem da sessão ${sid} — retorno idle descartado:`, err);
+      });
     });
   }
 
@@ -478,6 +541,68 @@ export class OpencodeHttpClient implements OpenCodeClient {
       return { parentID: deepGet(data, "parentID"), agent: deepGet(data, "agent") };
     } catch {
       return undefined;
+    }
+  }
+
+  /**
+   * True quando há ALGUMA execução em andamento na árvore da sessão: a
+   * própria sessionID com session.execution.started aberto OU um descendente
+   * (subagente) cujo resolveSessionOrigin vinculou à raiz = sessionID.
+   * Fonte: listener persistente sobre session.execution.started (abre
+   * registro) e session.execution.succeeded/failed/interrupted (fecha).
+   * Sessões desconhecidas são vinculadas à raiz em background; as que NÃO
+   * sobem até sessão própria são removidas do rastreio (terceiros não contam).
+   * Registros expirados (descendantTtlMs, default 30 min) são purgados a
+   * cada evento/consulta — nunca vazam memória.
+   * Opcional na interface OpenCodeClient: fakes antigos não implementam e o
+   * bridge trata via `?.` (degrada para false = comportamento pré-A2).
+   */
+  hasActiveDescendants(sessionID: string): boolean {
+    this.ensureEventStream();
+    this.purgeExpiredExecutions();
+    for (const [sid, entry] of this.activeExecutions) {
+      if (sid === sessionID || entry.rootSessionID === sessionID) return true;
+    }
+    return false;
+  }
+
+  /** Abre/fecha registros de execução no rastreio de descendentes. */
+  private trackExecutionEvent(ev: RawEvent): void {
+    const sid = sessionIDFromEvent(ev);
+    if (sid === "") return;
+    if (ev.type === "session.execution.started") {
+      this.purgeExpiredExecutions();
+      const entry: { startedAt: number; rootSessionID?: string } = { startedAt: Date.now() };
+      this.activeExecutions.set(sid, entry);
+      if (!this.isOwnSession(sid)) {
+        // Descendente desconhecido: vincula à raiz própria em background.
+        // Sessão de terceiros (fora da árvore) sai do rastreio.
+        void this.resolveSessionOrigin(sid).then((origin) => {
+          if (origin === undefined) {
+            this.activeExecutions.delete(sid);
+            return;
+          }
+          entry.rootSessionID = origin.rootSessionID;
+        }).catch(() => {
+          this.activeExecutions.delete(sid);
+        });
+      }
+      return;
+    }
+    if (
+      ev.type === "session.execution.succeeded" ||
+      ev.type === "session.execution.failed" ||
+      ev.type === "session.execution.interrupted"
+    ) {
+      this.activeExecutions.delete(sid);
+    }
+  }
+
+  /** Descarta registros de execução mais velhos que descendantTtlMs. */
+  private purgeExpiredExecutions(): void {
+    const now = Date.now();
+    for (const [sid, entry] of this.activeExecutions) {
+      if (now - entry.startedAt > this.descendantTtlMs) this.activeExecutions.delete(sid);
     }
   }
 
@@ -701,32 +826,35 @@ export async function main(opts: {
   // Entrega de retorno FORA do ciclo prompt→resposta (bug 2026-12-18): o
   // listener de idle precisa estar ativo DESDE O BOOT (antes do startBridge),
   // senão o retorno tardio do subagente em background vai para o vácuo.
-  opencode.onIdleReply((sessionID, text) => {
-    const chatJid = store.findChatBySessionID(sessionID);
+  opencode.onIdleReply(({ rootSessionID, text, agent }) => {
+    // Entrega tardia do FILHO (fix 2026-12-30): resultado de subagente é
+    // prefixado com o nome do agent para o dono saber de quem veio.
+    const outText = agent !== undefined && agent !== "" ? `[${agent}]\n\n${text}` : text;
+    const chatJid = store.findChatBySessionID(rootSessionID);
     if (chatJid === undefined) {
       logger.warn(
-        { sessionID },
+        { sessionID: rootSessionID },
         "retorno idle (background result) sem chat registrado no store — descartado",
       );
       return;
     }
-    const marked = withResponseMarker(text);
+    const marked = withResponseMarker(outText);
     void adapter
       .sendMessage(chatJid, marked)
       .then((result) => {
         // Mesma disciplina do sendTo do bridge: ids retornados → sentIds
         // (anti-eco por id) + fallback por texto + prefixo anti-eco.
         sentIds.recordText(marked);
-        if (marked !== text) sentIds.recordText(text);
+        if (marked !== outText) sentIds.recordText(outText);
         if (result && typeof result === "object") {
           for (const id of result.ids ?? (result.id !== undefined ? [result.id] : [])) {
             sentIds.record(id);
           }
         }
-        logger.info({ sessionID, chatJid, bytes: marked.length }, "retorno idle enviado ao chat");
+        logger.info({ sessionID: rootSessionID, chatJid, bytes: marked.length }, "retorno idle enviado ao chat");
       })
       .catch((err) => {
-        logger.warn({ err, sessionID, chatJid }, "falha ao enviar retorno idle ao chat");
+        logger.warn({ err, sessionID: rootSessionID, chatJid }, "falha ao enviar retorno idle ao chat");
       });
   });
 

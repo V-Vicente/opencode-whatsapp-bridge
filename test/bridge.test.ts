@@ -1269,3 +1269,94 @@ describe("startBridge — contexto de reply no prompt (feat/quoted-context-reply
     expect(text).toContain("[a mensagem citada continha mídia: image/png]");
   });
 });
+
+// ---- Aviso de processamento + fallback de vazio real (fix 2026-12-30) ----
+
+describe("startBridge — aviso de processamento com subagente e fallback de vazio real", () => {
+  let tmpDir: string;
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "bridge-notice-test-"));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+  function makeStore(): BridgeStore {
+    return new BridgeStore(join(tmpDir, "bridge.sqlite3"));
+  }
+
+  it("(a) vazio + hasActiveDescendants → aviso de subagente, SEM EMPTY_REPLY_TEXT", async () => {
+    const cfg = makeConfig();
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode({ hasActiveDescendants: () => true });
+    const logger = makeFakeLogger();
+    startBridge({ config: cfg, store: makeStore(), adapter, opencode: oc.opencode, logger, sentIds: new SentIds() });
+    feed(msg({ text: "delega pro subagente" }));
+    await flush();
+    expect(oc.prompts).toHaveLength(1);
+    oc.resolvePrompt("");
+    await flush();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.text).toBe("*Padmé :*\n\n⏳ Processando com subagente, te retorno em seguida.");
+    expect(sent[0]?.text).not.toContain("sem conteúdo de texto");
+  });
+
+  it("(b) prompt lento >15s sem descendentes → aviso ÚNICO, resposta tardia segue normal", async () => {
+    vi.useFakeTimers();
+    const cfg = makeConfig();
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const logger = makeFakeLogger();
+    startBridge({ config: cfg, store: makeStore(), adapter, opencode: oc.opencode, logger, sentIds: new SentIds() });
+    feed(msg({ text: "pergunta lenta" }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(oc.prompts).toHaveLength(1);
+    // 15s sem resposta → aviso único de processamento.
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.text).toBe("*Padmé :*\n\n⏳ Ainda processando, te retorno em seguida.");
+    // Resposta chega DEPOIS: é entregue normalmente, sem fallback.
+    oc.resolvePrompt("resposta tardia");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent.map((s) => s.text)).toContain("*Padmé :*\n\nresposta tardia");
+    // Aviso segue único: sem nova mensagem mesmo com o tempo passando.
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(sent).toHaveLength(2);
+  });
+
+  it("(c) resposta rápida (<15s) → NENHUM aviso de processamento", async () => {
+    vi.useFakeTimers();
+    const cfg = makeConfig();
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    startBridge({ config: cfg, store: makeStore(), adapter, opencode: oc.opencode, sentIds: new SentIds() });
+    feed(msg({ text: "pergunta rápida" }));
+    await vi.advanceTimersByTimeAsync(0);
+    oc.resolvePrompt("resposta rápida");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent).toEqual([{ chatJid: "1203630@g.us", text: "*Padmé :*\n\nresposta rápida" }]);
+    // Nem depois de muito tempo surge aviso (timer cancelado).
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("(d) vazio SEM descendentes → EMPTY_REPLY_TEXT (regressão do comportamento atual)", async () => {
+    const cfg = makeConfig();
+    const { adapter, sent, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode(); // fake sem hasActiveDescendants → degrada false
+    const logger = makeFakeLogger();
+    startBridge({ config: cfg, store: makeStore(), adapter, opencode: oc.opencode, logger, sentIds: new SentIds() });
+    feed(msg({ text: "x" }));
+    await flush();
+    oc.resolvePrompt("");
+    await flush();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.text).toBe(
+      "*Padmé :*\n\nOpenCode respondeu sem conteúdo de texto — verifique os logs do bridge.",
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionID: "sess-1" }),
+      "OpenCode respondeu sem conteúdo de texto",
+    );
+  });
+});

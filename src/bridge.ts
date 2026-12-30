@@ -63,6 +63,13 @@ export interface OpenCodeClient {
    * sessão trava em busy (bug pós-E2E 2026-12-18).
    */
   markOwnSession?(sessionID: string): void;
+  /**
+   * Opcional (fix 2026-12-30): true quando há execução em andamento na
+   * árvore da sessão (subagente). Implementado só pelo cliente real
+   * (OpencodeHttpClient); fakes antigos degradam para false (?.) e o
+   * fallback de vazio real permanece.
+   */
+  hasActiveDescendants?(sessionID: string): boolean;
 }
 
 /** Adapter de canal (implementado por waha-client.ts, B2). */
@@ -421,6 +428,13 @@ export function startBridge(deps: {
   }
 
   const EMPTY_REPLY_TEXT = "OpenCode respondeu sem conteúdo de texto — verifique os logs do bridge.";
+  // Fix 2026-12-30 (pai termina idle antes do filho): aviso de processamento
+  // com subagente quando o prompt do PAI resolve vazio mas há execução ativa
+  // na árvore; timer de 15s como aviso único por ciclo de prompt lento. O
+  // EMPTY_REPLY_TEXT fica reservado para vazio REAL sem descendentes ativos.
+  const SUBAGENT_NOTICE_TEXT = "⏳ Processando com subagente, te retorno em seguida.";
+  const STILL_PROCESSING_TEXT = "⏳ Ainda processando, te retorno em seguida.";
+  const PROCESSING_NOTICE_MS = 15_000;
 
   /**
    * Contexto de reply (feat/quoted-context-reply): prefixo textual do prompt
@@ -496,21 +510,33 @@ export function startBridge(deps: {
     const hasAttachment = prepared.kind === "media";
     const attachment = hasAttachment ? prepared.attachment : null;
     const promptTimeoutMs = prepared.kind === "media" ? config.promptMediaTimeoutMs : undefined;
+    // Aviso único de processamento (condição b, fix 2026-12-30): timer por
+    // ciclo, iniciado quando o prompt parte; se a resposta chegar antes,
+    // é cancelado — resposta tardia segue normalmente (sem fallback extra).
+    let clearProcessingNotice: () => void = () => {};
     queue = queue
       .then(() => ensureSession(chatJid))
-      .then((sessionID) =>
-        opencode
+      .then((sessionID) => {
+        const noticeTimer = setTimeout(() => {
+          logger?.info({ chatJid, sessionID }, "aviso único de processamento (>15s sem resposta)");
+          void sendTo(chatJid, STILL_PROCESSING_TEXT).catch((err: unknown) => {
+            logger?.warn({ err, chatJid }, "falha ao enviar aviso de processamento");
+          });
+        }, PROCESSING_NOTICE_MS);
+        clearProcessingNotice = () => clearTimeout(noticeTimer);
+        return opencode
           .prompt(
             sessionID,
             [{ type: "text", text: promptText }],
             promptTimeoutMs !== undefined ? { timeoutMs: promptTimeoutMs } : undefined,
           )
-          .then((parts) => ({ sessionID, parts })),
-      )
+          .then((parts) => ({ sessionID, parts }));
+      })
       .finally(() => {
         // Limpeza (A6): após o ciclo (resposta, timeout ou erro), apaga o
         // arquivo/frames do tmp — guard do MediaService impede path traversal.
         if (attachment !== null) media?.cleanup(MediaService.pathsOf(attachment));
+        clearProcessingNotice();
       })
       .then(({ sessionID, parts }) => {
         const reply = extractReplyText(parts);
@@ -527,7 +553,20 @@ export function startBridge(deps: {
               throw err;
             });
         }
+        // Vazio com SUBAGENTE ativo na árvore (fix 2026-12-30): o ciclo do
+        // PAI resolve sem texto porque a resposta vem do FILHO depois — não
+        // é vazio real. Avisa e a entrega tardia chega via onIdleReply.
+        if (opencode.hasActiveDescendants?.(sessionID)) {
+          logger?.info(
+            { sessionID, chatJid },
+            "prompt resolveu vazio com subagente ativo — aviso de processamento (entrega tardia via onIdleReply)",
+          );
+          return sendTo(chatJid, SUBAGENT_NOTICE_TEXT).catch((err: unknown) => {
+            logger?.warn({ err, chatJid }, "falha ao enviar aviso de subagente");
+          });
+        }
         // Pior caso era silêncio total — agora avisa (E2E real 2026-12).
+        // Vazio REAL (sem descendentes ativos): fallback de sempre.
         logger?.warn(
           {
             sessionID,
@@ -545,6 +584,7 @@ export function startBridge(deps: {
         });
       })
       .catch((err: unknown) => {
+        clearProcessingNotice();
         logger?.error({ err }, "falha no ciclo prompt→resposta");
         return sendTo(chatJid, OPENCODE_ERROR_TEXT).catch(() => {});
       });

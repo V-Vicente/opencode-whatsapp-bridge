@@ -368,7 +368,7 @@ describe("onIdleReply (background result)", () => {
     ]);
     client.markOwnSession("ses_pai");
     const got: Array<{ sessionID: string; text: string }> = [];
-    client.onIdleReply((sessionID, text) => got.push({ sessionID, text }));
+    client.onIdleReply((r) => got.push({ sessionID: r.sessionID, text: r.text }));
     await vi.waitFor(() => expect(got).toHaveLength(1));
     expect(got[0]).toEqual({ sessionID: "ses_pai", text: "Segunda\nparte final." });
   });
@@ -405,6 +405,82 @@ describe("onIdleReply (background result)", () => {
     expect(got).toEqual([]);
   });
 
+  it("idle: subagente fora de ownSessions — filho entrega (rootSessionID, texto, agent) após o PAI resolver vazio (bug 2026-12-30, cenário real)", async () => {
+    // Cenário real: pai ses_pai (prompt ativo) delega em background e termina
+    // idle ANTES do filho. O prompt do pai resolve com parts vazios; DEPOIS a
+    // sessão FILHO (desconhecida) emite text.ended + execution.succeeded.
+    const lines = [
+      sseLine("session.text.ended", { sessionID: "ses_filho", assistantMessageID: "msg_f1", ordinal: 0, text: "Plano" }),
+      sseLine("session.text.ended", { sessionID: "ses_filho", assistantMessageID: "msg_f1", ordinal: 1, text: "completo." }),
+      sseLine("session.execution.succeeded", { sessionID: "ses_filho" }),
+    ];
+    const { impl } = makeFetch([
+      new Response(sseStream(lines), { status: 200 }),
+      new Response(JSON.stringify({ data: { id: "msg_user", type: "user" } }), { status: 200 }),
+    ]);
+    // Timeout curto: o ciclo do PAI resolve vazio no timeout (não há
+    // execution.* do pai no stream — só o filho emite, como em produção).
+    const client = new OpencodeHttpClient("http://h", AUTH, impl, { promptTimeoutMs: 50 });
+    client.markOwnSession("ses_pai");
+    // Cadeia: ses_filho → ses_pai (raiz própria), agent do filho.
+    const original = (client as unknown as { fetchImpl: typeof fetch }).fetchImpl;
+    (client as unknown as { fetchImpl: typeof fetch }).fetchImpl = async (url, init) => {
+      if (url.includes("/api/session/ses_filho")) {
+        return sessionResponse({ id: "ses_filho", parentID: "ses_pai", agent: "agro/coelhos" });
+      }
+      return original(url, init);
+    };
+    const got: Array<{ sessionID: string; rootSessionID: string; text: string; agent?: string }> = [];
+    client.onIdleReply((r) => got.push({ sessionID: r.sessionID, rootSessionID: r.rootSessionID, text: r.text, agent: r.agent }));
+    // 1) Prompt do pai resolve SEM texto (ciclo do pai termina antes do filho).
+    const promptPromise = client.prompt("ses_pai", [{ type: "text", text: "delega" }]);
+    const parts = await promptPromise;
+    expect(parts).toEqual([]); // pai não produziu texto próprio
+    await vi.waitFor(() => expect(got).toHaveLength(1));
+    // 2) Resposta real do FILHO entregue com a RAIZ e o agent.
+    expect(got[0]).toEqual({
+      sessionID: "ses_filho",
+      rootSessionID: "ses_pai",
+      text: "Plano\ncompleto.",
+      agent: "agro/coelhos",
+    });
+  });
+
+  it("idle: ciclo do FILHO fora da árvore (terceiros) → callback NÃO disparado", async () => {
+    const lines = [
+      sseLine("session.text.ended", { sessionID: "ses_cli", assistantMessageID: "msg_c", ordinal: 0, text: "resultado de CLI alheia" }),
+      sseLine("session.execution.succeeded", { sessionID: "ses_cli" }),
+    ];
+    const { impl } = makeFetch([
+      new Response(sseStream(lines), { status: 200 }),
+    ]);
+    const client = new OpencodeHttpClient("http://h", AUTH, impl);
+    const original = (client as unknown as { fetchImpl: typeof fetch }).fetchImpl;
+    (client as unknown as { fetchImpl: typeof fetch }).fetchImpl = async (url, init) => {
+      if (url.includes("/api/session/ses_cli")) {
+        return sessionResponse({ id: "ses_cli", parentID: "ses_cli_root" });
+      }
+      return original(url, init);
+    };
+    const got: unknown[] = [];
+    client.onIdleReply(() => got.push("cb"));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(got).toEqual([]);
+  });
+
+  it("idle: sessão própria entrega agent indefinido e rootSessionID = sessionID (contrato)", async () => {
+    const client = idleClient([
+      sseLine("session.text.ended", { sessionID: "ses_own", assistantMessageID: "msg_o", ordinal: 0, text: "texto próprio" }),
+      sseLine("session.execution.succeeded", { sessionID: "ses_own" }),
+    ]);
+    client.markOwnSession("ses_own");
+    const got: Array<{ sessionID: string; rootSessionID: string; agent?: string; text: string }> = [];
+    client.onIdleReply((r) => got.push(r));
+    await vi.waitFor(() => expect(got).toHaveLength(1));
+    expect(got[0]).toEqual({ sessionID: "ses_own", rootSessionID: "ses_own", text: "texto próprio" });
+    expect(got[0]?.agent).toBeUndefined();
+  });
+
   it("idle: sessão sem texto acumulado não chama cb", async () => {
     const client = idleClient([
       sseLine("session.execution.succeeded", { sessionID: "ses_muda" }),
@@ -424,10 +500,94 @@ describe("onIdleReply (background result)", () => {
     ]);
     client.markOwnSession("ses_p");
     const got: string[] = [];
-    client.onIdleReply((_sid, text) => got.push(text));
+    client.onIdleReply((r) => got.push(r.text));
     await vi.waitFor(() => expect(got).toHaveLength(1));
     await new Promise((r) => setTimeout(r, 20));
     expect(got).toEqual(["única entrega"]);
+  });
+});
+
+// ---- hasActiveDescendants: rastreio de execuções na árvore (A2, bug 2026-12-30) ----
+
+describe("hasActiveDescendants (rastreio de descendentes ativos)", () => {
+  /** SSE com os eventos espaçados no tempo (rastreio observa transições). */
+  function sseStreamDelayed(lines: string[], stepMs = 15): ReadableStream<Uint8Array> {
+    const enc = new TextEncoder();
+    return new ReadableStream({
+      start(controller) {
+        lines.forEach((l, i) => {
+          setTimeout(() => controller.enqueue(enc.encode(l + "\n")), (i + 1) * stepMs);
+        });
+        setTimeout(() => controller.close(), (lines.length + 1) * stepMs);
+      },
+    });
+  }
+
+  /** Cliente com SSE fake + GETs de sessão fake (cadeia via clientFor-like). */
+  function trackingClient(
+    lines: string[],
+    sessions: Array<{ id: string; parentID?: string; agent?: string }> = [],
+    opts: { descendantTtlMs?: number } = {},
+  ) {
+    const { impl } = makeFetch([new Response(sseStreamDelayed(lines), { status: 200 })]);
+    const client = new OpencodeHttpClient("http://h", AUTH, impl, opts);
+    const original = (client as unknown as { fetchImpl: typeof fetch }).fetchImpl;
+    (client as unknown as { fetchImpl: typeof fetch }).fetchImpl = async (url, init) => {
+      const m = /\/api\/session\/([^?/]+)$/.exec(url);
+      if (m) {
+        const found = sessions.find((s) => s.id === decodeURIComponent(m[1]!));
+        return found ? sessionResponse(found) : new Response("{}", { status: 404 });
+      }
+      return original(url, init);
+    };
+    return client;
+  }
+
+  it("started→succeeded da própria sessão: true → false", async () => {
+    const client = trackingClient([
+      sseLine("session.execution.started", { sessionID: "ses_p" }),
+      sseLine("session.execution.succeeded", { sessionID: "ses_p" }),
+    ]);
+    client.markOwnSession("ses_p");
+    client.hasActiveDescendants("ses_p"); // abre o stream
+    await vi.waitFor(() => expect(client.hasActiveDescendants("ses_p")).toBe(true), { interval: 5 });
+    await vi.waitFor(() => expect(client.hasActiveDescendants("ses_p")).toBe(false));
+  });
+
+  it("subagente ativo vinculado à raiz própria: hasActiveDescendants(raiz) === true", async () => {
+    const client = trackingClient(
+      [sseLine("session.execution.started", { sessionID: "ses_filho" })],
+      [{ id: "ses_filho", parentID: "ses_pai", agent: "agro/coelhos" }, { id: "ses_pai", parentID: "ses_root" }],
+    );
+    client.markOwnSession("ses_root");
+    client.hasActiveDescendants("ses_root");
+    // Vinculação é async (resolveSessionOrigin): espera resolver.
+    await vi.waitFor(() => expect(client.hasActiveDescendants("ses_root")).toBe(true), { interval: 5 });
+    // E a raiz da árvore intermediária NÃO conta (só a raiz própria).
+    expect(client.hasActiveDescendants("ses_pai")).toBe(false);
+  });
+
+  it("descendente de terceiros (fora da árvore) não conta", async () => {
+    const client = trackingClient(
+      [sseLine("session.execution.started", { sessionID: "ses_cli" })],
+      [{ id: "ses_cli", parentID: "ses_cli_root" }, { id: "ses_cli_root" }],
+    );
+    client.hasActiveDescendants("ses_root");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(client.hasActiveDescendants("ses_root")).toBe(false);
+  });
+
+  it("TTL: registro expira após descendantTtlMs (sem vazamento)", async () => {
+    const c2 = trackingClient(
+      [sseLine("session.execution.started", { sessionID: "ses_zumbi" })],
+      [], // sessão própria: sem resolução de origem — só o TTL a remove
+      { descendantTtlMs: 20 },
+    );
+    c2.markOwnSession("ses_zumbi");
+    c2.hasActiveDescendants("ses_zumbi");
+    await vi.waitFor(() => expect(c2.hasActiveDescendants("ses_zumbi")).toBe(true), { interval: 5 });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(c2.hasActiveDescendants("ses_zumbi")).toBe(false);
   });
 });
 
