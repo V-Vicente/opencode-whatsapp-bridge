@@ -180,3 +180,29 @@ Tabela `messages` no store (SQLite): `id, timestamp, direction (inbound|outbound
 2. Evento `permission.asked` → pergunta postada no grupo (ou auto-resposta se casar regra SEMPRE no store).
 3. Resposta do dono no grupo → `POST .../reply {decision}` → 204.
 4. Timeout (`PERMISSION_TIMEOUT_MS`) → `reject` (**fail-closed**).
+
+## Multi-agente e fluxo de sessão (2026-12-30)
+
+**Roteamento agente ↔ chat** (fonte única: `src/agents.ts` + tabela `chat_agents` no store):
+- Default = `padme` (Padmé, agente com memória por pessoa em `~/MemoryPalace/Salas/WhatsApp/`); self-chat do dono = `eduarda` FIXO (não sobrescrevível).
+- `POST /api/session` aceita `{"agent": "<id do .md>"}` (validado ao vivo contra o opencode 2.4.4). `ensureSession` resolve o agente via roteamento e cria a sessão com ele.
+- Comandos owner-only: `/agents` (lista numerada) e `/assign <id|nome> [chat|nome]`. **`orderedAgentsList()` é a única ordenação** — o número exibido em `/agents` é exatamente o aceito em `/assign` (bug de off-by-order corrigido com regressão). Troca de agente derruba a sessão do chat (`dropChatSession`) — persona nova sem histórico cruzado.
+- `/reset` é GLOBAL e restrito ao self-chat do dono: `resetAllSessions()` derruba todas as sessões do store (contagem na resposta; falha individual não derruba o lote); `chat_agents` preservado.
+
+**Prefixos de resposta e anti-eco multi-agente:**
+- Marker por CHAT (`*Padmé :*` / `*Eduarda :*`) derivado do roteamento via `AGENT_DISPLAY` (fallback: capitalize).
+- Anti-eco: `fromMe` (condição primária) + prefixo de QUALQUER agente conhecido = eco descartado; contato real com texto parecido NUNCA é descartado.
+
+**Identidade do interlocutor (prefixo por prompt):**
+- Ordem no prompt: interlocutor → quoted-context → mensagem. Prioridade do nome: store (`chats.name`) → pushname WAHA (`findContactName`, cache TTL 5 min) → instrução neutra EXPLÍCITA ("não assuma que é o dono"). Diretiva imperativa: proíbe usar o nome do dono mesmo com histórico antigo dizendo o contrário.
+- Grupos e self-chat do dono: nenhuma instrução de identidade.
+- Histórico envenenado (instrução antiga na sessão): resolver com `/reset`.
+
+**Auto-atendimento de LID + blacklist:**
+- Mensagem não-autorizada com `*@lid`: resolve LID→PN (`remoteJidAlt` do inbound grátis; senão varredura invertida de `/groups` — `findPhoneByLid`). PN autorizado → cria chat do LID automaticamente (nome/persona copiados, access `chat`) e re-processa a mensagem. PN não autorizado → blacklist persistente (`lid_blacklist`, com nome do contato). Resolução falhou → descarte com dica de `/add-chat`, SEM blacklist (nunca blacklistear às cegas). Caches: sucesso 24h, falha 10 min. Broadcast/status/newsletter/meta.ai nunca resolvem.
+- Comandos owner-only: `/blacklist`, `/blacklist-add`, `/blacklist-remove` (número/JID/nome).
+
+**Fila e latência:**
+- Fila POR CHAT (`Map<chatJid, Promise>` + helper `enqueue`): chats diferentes em paralelo, ordem intra-chat preservada.
+- Log de latência do ciclo prompt→resposta (`totalMs`/`promptMs`/`queueMs`; warn ≥15s). Avisos ao chat: "⏳ Processando com subagente" (prompt do pai resolve vazio com `hasActiveDescendants`) e "⏳ Ainda processando" (timer único de 15 s por ciclo). `EMPTY_REPLY_TEXT` só no vazio real.
+- Resposta tardia de subagente: `onIdleReply` acumula `session.text.ended` também de sessões fora de `ownSessions` e entrega ao chat de origem via `resolveSessionOrigin` (prefixo `[<agent>]`).

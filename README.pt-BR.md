@@ -156,8 +156,8 @@ wa-bridge permissions revoke <padrão> # revoga regras SEMPRE que casam o padrã
 /owners                        lista donos
 /add-owner <jid|número>        adiciona dono
 /remove-owner <jid|número>     remove dono
-/chats                         chats registrados
-/add-chat <número> [nome]      registra chat
+/chats                         chats registrados, com o agente atribuído a cada um
+/add-chat <número> [nome]      registra chat (access default "chat"; promova com /chat allow)
 /remove-chat <número|nome>     remove chat
 /groups                        grupos do WhatsApp
 /add-group <nome>              registra grupo como chat alvo
@@ -165,6 +165,12 @@ wa-bridge permissions revoke <padrão> # revoga regras SEMPRE que casam o padrã
 /permissions                   lista regras SEMPRE
 /revoke [padrão]               revoga regra SEMPRE
 /reload                        recarrega a sessão do chat (contexto novo)
+/reset                         reseta TODAS as sessões do bridge (SÓ no self-chat do dono)
+/blacklist                     lista LIDs na blacklist (com nome do contato quando houver)
+/blacklist-add <número|jid> [nome]    adiciona LID à blacklist manualmente
+/blacklist-remove <número|jid|nome>   remove da blacklist (número, JID ou nome)
+/agents                        lista agentes atribuíveis (numerados; mostra default e o atual do chat)
+/assign <id|nome> [chat|nome]  atribui agente a um chat (recria a sessão do chat)
 ```
 
 **Configuração de modos/chats (dono no auto-chat; admins do próprio chat):**
@@ -176,6 +182,33 @@ wa-bridge permissions revoke <padrão> # revoga regras SEMPRE que casam o padrã
 /chat list                                    lista chats autorizados
 /mode autonomo|restrito                       troca o modo do bot
 /admin allow|deny <num> / admin list          gerencia admins (só dono no auto-chat)
+```
+
+### Multi-agente (Padmé default, Eduarda para o dono)
+
+Todo chat é atendido por um **agente**:
+
+- **Padmé** é o agente **default** de todos os chats — assistente pessoal com memória por pessoa (`~/MemoryPalace/Salas/WhatsApp/<contato>.md`).
+- **Eduarda** é a agente **fixa** do self-chat do dono (não pode ser reatribuída).
+
+Comandos (só dono): `/agents` lista os agentes atribuíveis (numerados — o número exibido é exatamente o que o `/assign` aceita); `/assign <id|nome> [chat|nome]` atribui um agente a um chat. A troca de agente **recria a sessão do chat** (sem histórico cruzado entre personas). O roteamento é persistido no SQLite (tabela `chat_agents`) e sobrevive a restarts.
+
+Os prefixos de resposta seguem o agente: `*Padmé :*` / `*Eduarda :*` (fonte única: roteamento + mapa de display em `src/agents.ts`). O anti-eco reconhece todos os prefixos válidos, mas só para mensagens `fromMe` — contato real citando um prefixo nunca é descartado.
+
+### Níveis de acesso
+
+- Chats registrados por `/add-chat` (e LIDs auto-atendidos) nascem com access **`chat`** (limitado). Promova com `/chat allow <número|nome> completo`.
+- Chats já registrados mantêm o nível no re-add (upsert preserva). O grupo-alvo legado e o self-chat do dono são sempre `full`.
+- Trocar o nível exige `/reload` (ou vale na próxima sessão).
+
+### Deploy / restart (produção)
+
+A produção roda `dist/` via o serviço systemd user **`wa-bridge.service`** (`.env` carregado por `scripts/start-bridge.sh`; `Restart=on-failure`):
+
+```bash
+cd ~/Code/opencode-waha-connect && npm run build   # rebuild do dist/
+systemctl --user restart wa-bridge.service
+journalctl --user -u wa-bridge.service -n 20       # procure "bridge UP"
 ```
 
 ### Exemplo real de uso
