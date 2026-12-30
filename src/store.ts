@@ -446,11 +446,20 @@ export class BridgeStore {
    * dono (eduarda fixo) vive em resolveAgentForChat (src/agents.ts) — o
    * store é burro de propósito (não conhece botJids).
    */
-  getAgentFor(chatJid: string): string {
+  /**
+   * SOMENTE a atribuição explícita da tabela chat_agents (sem fold no
+   * default) — quem exibe "(default)" (ex.: /chats) precisa distinguir
+   * "atribuído" de "caiu no default".
+   */
+  getAssignedAgent(chatJid: string): string | undefined {
     const row = this.db.prepare("SELECT agent FROM chat_agents WHERE chat_jid = ?").get(chatJid) as
       | { agent: string }
       | undefined;
-    return row?.agent ?? DEFAULT_AGENT;
+    return row?.agent;
+  }
+
+  getAgentFor(chatJid: string): string {
+    return this.getAssignedAgent(chatJid) ?? DEFAULT_AGENT;
   }
 
   /** Upsert idempotente (/assign pode re-atribuir). */

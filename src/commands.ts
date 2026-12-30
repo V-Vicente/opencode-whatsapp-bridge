@@ -81,6 +81,12 @@ export type AdminCommandsDeps = {
   availableAgents?: string[];
   /** Agente atual do chat (resolveAgentForChat — default padme, self-chat eduarda). */
   currentAgent?(chatJid: string): string;
+  /**
+   * Agente do chat + sinal de origem p/ /chats (resolveChatAgentInfo):
+   * "→ Padmé (default)" só quando NÃO há atribuição explícita. Opcional:
+   * build sem wiring exibe só o agente efetivo (currentAgent), sem marker.
+   */
+  chatAgentInfo?(chatJid: string): { agent: string; isDefault: boolean };
   /** Upsert da atribuição (store.setAgentFor). */
   setAgentFor?(chatJid: string, agent: string): void;
   /** true quando o chat é o self-chat do dono (assign recusado — eduarda fixo). */
@@ -633,8 +639,19 @@ export class AdminCommands {
     const chats = this.deps.store.listChats();
     if (!chats.length) return "Nenhum chat registrado.";
     return `Chats registrados:\n${chats
-      .map((c) => `- ${c.chatJid}${c.name ? ` (${c.name})` : ""} [${c.kind}]`)
+      .map((c) => `- ${c.chatJid}${c.name ? ` (${c.name})` : ""} [${c.kind}] → ${this.chatAgentLabel(c.chatJid)}`)
       .join("\n")}`;
+  }
+
+  /** Display do agente do chat p/ /chats, com "(default)" só na queda no default. */
+  private chatAgentLabel(chatJid: string): string {
+    const info = this.deps.chatAgentInfo?.(chatJid);
+    if (info !== undefined) {
+      return info.isDefault ? `${agentDisplay(info.agent)} (default)` : agentDisplay(info.agent);
+    }
+    // Build antiga (sem wiring do sinal): mostra o agente efetivo, sem marker.
+    const current = this.deps.currentAgent?.(chatJid);
+    return current !== undefined ? agentDisplay(current) : "desconhecido";
   }
 
   private async addChat(raw: string, name?: string): Promise<string> {

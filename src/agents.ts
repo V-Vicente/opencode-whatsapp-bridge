@@ -61,3 +61,19 @@ export function resolveAgentForChat(
   if (isSelfChatAny(chatJid, deps.botJids)) return OWNER_AGENT;
   return deps.store.getAgentFor(chatJid);
 }
+
+/**
+ * Agente do chat + SINAL de origem ("default" vs "atribuído"/owner), para
+ * exibições que diferenciam atribuição explícita de queda no default
+ * (ex.: /chats mostra "→ Padmé (default)" só quando NÃO há atribuição).
+ * Mesma fonte do roteamento: store (chat_agents) + regra do self-chat.
+ */
+export function resolveChatAgentInfo(
+  chatJid: string,
+  deps: { store: { getAssignedAgent(chatJid: string): string | undefined }; botJids: readonly string[] },
+): { agent: string; isDefault: boolean } {
+  if (isSelfChatAny(chatJid, deps.botJids)) return { agent: OWNER_AGENT, isDefault: false };
+  const assigned = deps.store.getAssignedAgent(chatJid);
+  if (assigned !== undefined) return { agent: assigned, isDefault: false };
+  return { agent: DEFAULT_AGENT, isDefault: true };
+}

@@ -22,7 +22,7 @@ import { AdminCommands } from "./commands.js";
 import { startBridge, type OpenCodeClient, type PermissionAction, type PermissionHandler, type PromptPart } from "./bridge.js";
 import { MediaService } from "./media.js";
 import { loadConfig, withResponseMarker } from "./config.js";
-import { resolveAgentForChat, responseMarkerFor } from "./agents.js";
+import { resolveAgentForChat, resolveChatAgentInfo, responseMarkerFor } from "./agents.js";
 import { SentIds } from "./sent-ids.js";
 import { BridgeStore } from "./store.js";
 import { HistoryPusher, MessageLogger } from "./message-log.js";
@@ -864,6 +864,10 @@ export async function main(opts: {
     isSelfChat: (chatJid) => agentsHook.isSelfChat?.(chatJid) ?? false,
     currentAgent: (chatJid) =>
       agentsHook.currentAgent?.(chatJid) ?? store.getAgentFor(chatJid),
+    // /chats: agente + sinal default/atribuído (mesma fonte do roteamento;
+    // botJids só o BOT_JID do env — mesma degradação declarada do idle-reply).
+    chatAgentInfo: (chatJid) =>
+      resolveChatAgentInfo(chatJid, { store, botJids: [config.botJid] }),
     setAgentFor: (chatJid, agent) => store.setAgentFor(chatJid, agent),
     dropChatSession: (chatJid) => {
       const fn = resetHook.fn;
