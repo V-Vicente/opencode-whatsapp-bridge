@@ -256,7 +256,9 @@ describe("auto-chat do bot casa @lid e @c.us (fix E2E G2)", () => {
     await vi.waitFor(() => expect(oc.prompts).toHaveLength(1), { timeout: 2000 });
     oc.resolvePrompt("resposta da bridge");
     await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 2000 });
-    expect(sent[0]).toEqual({ chatJid: SELF_LID, text: "*Padmé :*\n\nresposta da bridge" });
+    expect(sent[0]).toEqual({ chatJid: SELF_LID, // feat/multiagente-padme: self-chat do owner é SEMPRE eduarda
+    text: "*Eduarda :*\n\nresposta da bridge",
+  });
 
     // Webhook devolve o eco da própria resposta (id serializado, formato diferente do cache)
     feed(

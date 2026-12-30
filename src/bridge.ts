@@ -14,7 +14,8 @@
 import type { Logger } from "pino";
 
 import { parseDecision } from "./decisions.js";
-import { RESPONSE_MARKER, isSelfChat, isSelfChatAny, withResponseMarker, type Config } from "./config.js";
+import { isSelfChat, isSelfChatAny, withResponseMarker, type Config } from "./config.js";
+import { matchesAnyResponseMarker, resolveAgentForChat, responseMarkerFor } from "./agents.js";
 import { IGNORE_UNAUTHORIZED, routeDecision } from "./router.js";
 import type { BridgeStore } from "./store.js";
 import { SentIds, classifyFromMe as classifyFromMeSentIds, type FromMeClass as SentFromMeClass } from "./sent-ids.js";
@@ -43,7 +44,12 @@ export type PromptPart = { type: string; text?: string; ignored?: boolean };
  * o campo `permission` no session.create.
  */
 export interface OpenCodeClient {
-  createSession(opts: { permissionAction: PermissionAction; directory?: string }): Promise<{
+  createSession(opts: {
+    permissionAction: PermissionAction;
+    directory?: string;
+    /** Agente do chat (feat/multiagente-padme): incluído no body quando presente. */
+    agent?: string;
+  }): Promise<{
     sessionID: string;
   }>;
   /**
@@ -143,6 +149,13 @@ export type BridgeHandle = {
    * Owner-only; a guarda vive no router de comandos.
    */
   resetSession(chatJid: string): Promise<string>;
+  /**
+   * Multi-agente: true quando o chat é o self-chat do bot (QUALQUER forma do
+   * JID — botJids resolve no boot). Usado no wiring de /assign (recusa).
+   */
+  isSelfChatJid(chatJid: string): boolean;
+  /** Agente efetivo do chat (roteamento M1: self-chat eduarda, resto store/default). */
+  agentForChat(chatJid: string): string;
 };
 
 // ---- Helpers ----
@@ -415,8 +428,12 @@ export function startBridge(deps: {
     text: string,
     opts: { sessionId?: string } = {},
   ): Promise<void> {
-    // Ponto único do prefixo anti-eco: toda saída do bridge leva o marcador.
-    const marked = withResponseMarker(text);
+    // Ponto único do prefixo anti-eco: toda saída do bridge leva o marcador
+    // DO AGENTE do chat de destino (multi-agente, fonte única = roteamento M1).
+    const marked = withResponseMarker(
+      text,
+      responseMarkerFor(resolveAgentForChat(chatJid, { store, botJids: [...botJids] })),
+    );
     const result: SendResult | void = await adapter.sendMessage(chatJid, marked);
     // Fallback por texto: grava SEMPRE (mesmo sem id no retorno do adapter).
     // Grava o texto marcado e o corpo original: cobre eco com prefixo
@@ -473,10 +490,13 @@ export function startBridge(deps: {
     // REUSADA do store (existing) é IMUNE — o action é definido só na
     // criação; trocar o nível do chat exige /reload (recria a sessão).
     const access = store.getChatAccess(chatJid);
-    const opts: { permissionAction: PermissionAction; directory?: string } = {
+    const opts: { permissionAction: PermissionAction; directory?: string; agent?: string } = {
       permissionAction: access === "chat" ? "deny" : permissionActionFor(config.permissionMode),
     };
     if (config.opencodeDirectory !== undefined) opts.directory = config.opencodeDirectory;
+    // Multi-agente (feat/multiagente-padme): agente resolvido do CHAT (M1 —
+    // resolveAgentForChat cobre self-chat do dono → eduarda fixo).
+    opts.agent = resolveAgentForChat(chatJid, { store, botJids: [...botJids] });
     return opencode.createSession(opts)
       .then((created) => {
         store.upsertSession(chatJid, created.sessionID);
@@ -934,11 +954,14 @@ export function startBridge(deps: {
       return;
     }
 
-    // 1. Anti-eco por prefixo (camada extra, vale para fromMe true/false):
-    //    qualquer mensagem cujo texto começa com o marcador das respostas da
-    //    bridge é eco e nunca vira prompt/comando.
-    if (msg.text.startsWith(RESPONSE_MARKER)) {
-      logger?.info({ chatJid: msg.chatJid, id: msg.id }, "mensagem descartada: eco (prefixo Padmé)");
+    // 1. Anti-eco por prefixo (multi-agente): fromMe que começa com QUALQUER
+    //    marker válido de agente (*Padmé :*, *Eduarda :*, derivados do mapa)
+    //    é eco — independente do agente do chat. fromMe é a condição PRIMÁRIA:
+    //    contato real com texto parecido NUNCA é descartado aqui (cai no
+    //    router como contexto/prompt normal). Em grupo, bot falando já vira
+    //    eco pelo classify "from-me-other" — comportamento preservado.
+    if (msg.fromMe && matchesAnyResponseMarker(msg.text)) {
+      logger?.info({ chatJid: msg.chatJid, id: msg.id }, "mensagem descartada: eco (prefixo de agente)");
       return;
     }
 
@@ -1188,5 +1211,7 @@ export function startBridge(deps: {
     stop: () => adapter.stop(),
     reloadSession,
     resetSession,
+    isSelfChatJid: (jid: string): boolean => multiChat && isSelfChatAny(jid, [...botJids]),
+    agentForChat: (jid: string): string => resolveAgentForChat(jid, { store, botJids: [...botJids] }),
   };
 }

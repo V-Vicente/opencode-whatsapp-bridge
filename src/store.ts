@@ -6,6 +6,7 @@ import path from "node:path";
 import Database from "better-sqlite3";
 
 import { normalizeUserPart } from "./config.js";
+import { DEFAULT_AGENT } from "./agents.js";
 
 /**
  * Remove o sufixo de device do JID ("5511:33@s.whatsapp.net" → "5511@..."),
@@ -99,6 +100,11 @@ export class BridgeStore {
         chat_jid TEXT PRIMARY KEY,
         name TEXT,
         created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS chat_agents (
+        chat_jid TEXT PRIMARY KEY,
+        agent TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS config_audit (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -431,6 +437,30 @@ export class BridgeStore {
   /** true se removeu (0 = não estava na blacklist). */
   removeBlacklist(chatJid: string): boolean {
     return this.db.prepare("DELETE FROM lid_blacklist WHERE chat_jid = ?").run(chatJid).changes > 0;
+  }
+
+  // ---- agente por chat (feat/multiagente-padme) ----
+
+  /**
+   * Agente atribuído ao chat OU o default (padme). Regra do self-chat do
+   * dono (eduarda fixo) vive em resolveAgentForChat (src/agents.ts) — o
+   * store é burro de propósito (não conhece botJids).
+   */
+  getAgentFor(chatJid: string): string {
+    const row = this.db.prepare("SELECT agent FROM chat_agents WHERE chat_jid = ?").get(chatJid) as
+      | { agent: string }
+      | undefined;
+    return row?.agent ?? DEFAULT_AGENT;
+  }
+
+  /** Upsert idempotente (/assign pode re-atribuir). */
+  setAgentFor(chatJid: string, agent: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO chat_agents (chat_jid, agent, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(chat_jid) DO UPDATE SET agent = excluded.agent, updated_at = excluded.updated_at`,
+      )
+      .run(chatJid, agent, new Date().toISOString());
   }
 
   close(): void {

@@ -14,12 +14,15 @@
 // - POST /api/session/{sid}/permission/{rid}/reply {decision}   → respondPermission
 // O stream de eventos é GLOBAL (inclui CLI local do usuário): o cliente
 // filtra por sessionID, registrando as sessões que ELE criou.
+import fs from "node:fs";
+
 import pino from "pino";
 
 import { AdminCommands } from "./commands.js";
 import { startBridge, type OpenCodeClient, type PermissionAction, type PermissionHandler, type PromptPart } from "./bridge.js";
 import { MediaService } from "./media.js";
 import { loadConfig, withResponseMarker } from "./config.js";
+import { resolveAgentForChat, responseMarkerFor } from "./agents.js";
 import { SentIds } from "./sent-ids.js";
 import { BridgeStore } from "./store.js";
 import { HistoryPusher, MessageLogger } from "./message-log.js";
@@ -214,7 +217,11 @@ export class OpencodeHttpClient implements OpenCodeClient {
     return h;
   }
 
-  async createSession(opts: { permissionAction: PermissionAction; directory?: string }): Promise<{
+  async createSession(opts: {
+    permissionAction: PermissionAction;
+    directory?: string;
+    agent?: string;
+  }): Promise<{
     sessionID: string;
   }> {
     // POST /api/session com ruleset plural {action, resource, effect}
@@ -233,6 +240,9 @@ export class OpencodeHttpClient implements OpenCodeClient {
       ];
     }
     if (opts.directory !== undefined && opts.directory !== "") body.directory = opts.directory;
+    // Multi-agente (feat/multiagente-padme, contrato validado ao vivo pelo
+    // gestor): `agent` no body — sessão nasce com "agent":"<nome>".
+    if (opts.agent !== undefined && opts.agent !== "") body.agent = opts.agent;
     const res = await this.fetchImpl(`${this.base}/api/session`, {
       method: "POST",
       headers: this.headers(),
@@ -811,6 +821,25 @@ export async function main(opts: {
   // o hook é preenchido assim que startBridge devolve o handle.
   const reloadHook: { fn?: (chatJid: string) => Promise<string> } = {};
   const resetHook: { fn?: (chatJid: string) => Promise<string> } = {};
+  // Multi-agente (feat/multiagente-padme): hooks preenchidos pós-startBridge
+  // (botJids do bridge incluem me.id/me.lid — aqui só o BOT_JID do env).
+  const agentsHook: {
+    isSelfChat?(chatJid: string): boolean;
+    currentAgent?(chatJid: string): string;
+  } = {};
+  // Agentes atribuíveis: *.md de PRIMEIRO nível do AGENTS_DIR (subdirs como
+  // agro/ e dev/ NÃO são atribuíveis). Falha de leitura → lista vazia com
+  // warn (multi-agente degrada, bridge segue de pé).
+  let availableAgents: string[] = [];
+  try {
+    const entries: fs.Dirent[] = fs.readdirSync(config.agentsDir, { withFileTypes: true });
+    availableAgents = entries
+      .filter((e) => e.isFile() && e.name.endsWith(".md"))
+      .map((e) => e.name.replace(/\.md$/, ""))
+      .sort();
+  } catch (err) {
+    logger.warn({ err, agentsDir: config.agentsDir }, "falha ao listar agentes — /assign indisponível");
+  }
   const commands = new AdminCommands({
     store,
     // Store dos modos do auto-chat (/chat *, /mode *, /admin *): o próprio
@@ -831,6 +860,16 @@ export async function main(opts: {
       if (fn === undefined) return Promise.reject(new Error("reset indisponível nesta build"));
       return fn(chatJid);
     },
+    availableAgents,
+    isSelfChat: (chatJid) => agentsHook.isSelfChat?.(chatJid) ?? false,
+    currentAgent: (chatJid) =>
+      agentsHook.currentAgent?.(chatJid) ?? store.getAgentFor(chatJid),
+    setAgentFor: (chatJid, agent) => store.setAgentFor(chatJid, agent),
+    dropChatSession: (chatJid) => {
+      const fn = resetHook.fn;
+      if (fn === undefined) return Promise.reject(new Error("drop indisponível nesta build"));
+      return fn(chatJid);
+    },
   });
 
   // Entrega de retorno FORA do ciclo prompt→resposta (bug 2026-12-18): o
@@ -848,7 +887,17 @@ export async function main(opts: {
       );
       return;
     }
-    const marked = withResponseMarker(outText);
+    // Marker DO AGENTE do chat (multi-agente): fonte única = roteamento no
+    // store. botJids aqui é só o BOT_JID do env (o me.lid resolvido no boot
+    // vive dentro do bridge) — self-chat @lid com retorno idle tardio é caso
+    // raro e cai no default padme; degradação declarada, sem risco de eco
+    // (o texto também vai ao sentIds como recordText).
+    const marked = withResponseMarker(
+      outText,
+      responseMarkerFor(
+        resolveAgentForChat(chatJid, { store, botJids: [config.botJid] }),
+      ),
+    );
     void adapter
       .sendMessage(chatJid, marked)
       .then((result) => {
@@ -901,6 +950,8 @@ export async function main(opts: {
   const bridge = startBridge({ config, store, adapter, opencode, permissions, commands, sentIds, media, messageLog, logger });
   reloadHook.fn = bridge.reloadSession;
   resetHook.fn = bridge.resetSession;
+  agentsHook.isSelfChat = (jid) => bridge.isSelfChatJid(jid);
+  agentsHook.currentAgent = (jid) => bridge.agentForChat(jid);
   logger.info("bridge iniciado");
   return {
     stop: async () => {

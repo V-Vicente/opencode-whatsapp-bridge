@@ -9,6 +9,7 @@
 // domínio); número puro de owner/chat vira `<num>@s.whatsapp.net`.
 import type { BridgeStore } from "./store.js";
 import type { Config } from "./config.js";
+import { DEFAULT_AGENT, agentDisplay } from "./agents.js";
 // Tipos compartilhados: types.ts é a FONTE (contrato contracts-auto-chat.md —
 // divergência dos tipos locais do Dev B consolidada na integração).
 import type { BotMode, ChatAccess } from "./types.js";
@@ -75,6 +76,17 @@ export type AdminCommandsDeps = {
    * BridgeStore em `store` (que, pós-integração do Dev A, implementa ModesStore).
    */
   modes?: ModesStore;
+  // ---- multi-agente (feat/multiagente-padme, injetados pelo wiring) ----
+  /** Agentes atribuíveis: *.md de PRIMEIRO nível de ~/.config/opencode/agents. */
+  availableAgents?: string[];
+  /** Agente atual do chat (resolveAgentForChat — default padme, self-chat eduarda). */
+  currentAgent?(chatJid: string): string;
+  /** Upsert da atribuição (store.setAgentFor). */
+  setAgentFor?(chatJid: string, agent: string): void;
+  /** true quando o chat é o self-chat do dono (assign recusado — eduarda fixo). */
+  isSelfChat?(chatJid: string): boolean;
+  /** Derruba a sessão atual do chat (mecânica /reset — recria no próximo prompt). */
+  dropChatSession?(chatJid: string): Promise<string>;
 };
 
 const DENIED_REPLY = "Apenas o dono pode usar comandos.";
@@ -194,6 +206,8 @@ const HELP = [
   "/status — status geral",
   "/permissions — regras SEMPRE",
   "/revoke [padrão]",
+  "/agents — agentes disponíveis + o agente atual deste chat",
+  "/assign <id|nome> [chat|nome] — atribui agente ao chat (troca vale no próximo prompt)",
   "/reload — recarrega a sessão do chat (contexto novo)",
   "/reset — reinicia a sessão do chat (histórico zerado; só dono)",
   "/chat status — modo do bot + conversas autorizadas",
@@ -291,6 +305,12 @@ export class AdminCommands {
       case "reload": {
         // Argumento extra é aceito e IGNORADO (sem semântica inventada).
         return { handled: true, reply: await this.reload(ctx.chatJid) };
+      }
+      case "agents": {
+        return { handled: true, reply: this.replyAgents(ctx.chatJid) };
+      }
+      case "assign": {
+        return { handled: true, reply: await this.assignAgent(args, ctx) };
       }
       case "reset": {
         // /reset é comando de DONO (fica depois da guarda global de dono —
@@ -473,6 +493,82 @@ export class AdminCommands {
     }
     this.deps.store.removeBlacklist(targets[0]!.chatJid);
     return `Removido da blacklist: ${targets[0]!.chatJid}`;
+  }
+
+  // ---- multi-agente (feat/multiagente-padme) ----
+
+  private agentsReady(): boolean {
+    return (
+      this.deps.availableAgents !== undefined &&
+      this.deps.setAgentFor !== undefined &&
+      this.deps.currentAgent !== undefined
+    );
+  }
+
+  /** Lista numerada dos agentes atribuíveis + agente atual do chat. */
+  private replyAgents(chatJid: string): string {
+    if (!this.agentsReady()) {
+      return "Multi-agente indisponível nesta build — atualize o bridge.";
+    }
+    // Contrato: o DEFAULT vem primeiro ("1. padme (default)") — o resto em
+    // ordem alfabética. (readdirSync sozinho ordenaria eduarda antes de padme.)
+    const ordered = [...this.deps.availableAgents!];
+    const di = ordered.indexOf(DEFAULT_AGENT);
+    if (di > 0) ordered.unshift(ordered.splice(di, 1)[0]!);
+    const lines = ordered.map(
+      (id, i) => `${i + 1}. ${id}${id === DEFAULT_AGENT ? " (default)" : ""}`,
+    );
+    const current = this.deps.currentAgent!(chatJid);
+    return [
+      "Agentes disponíveis:",
+      ...lines,
+      `Agente atual deste chat: ${current} (${agentDisplay(current)})`,
+    ].join("\n");
+  }
+
+  /**
+   * /assign <id|nome> [chat|nome]: id é o NÚMERO da lista de /agents ou o
+   * nome do agente (ex. "padme"). Alvo: chat atual (sem 2º arg) ou resolvido
+   * por número/nome/JID (resolveChatTarget, mesmo padrão do /chat allow).
+   * Self-chat do dono → recusa (eduarda é FIXO). Upsert + drop da sessão
+   * (próximo prompt abre sessão nova com o agente novo).
+   */
+  private async assignAgent(args: string[], ctx: CommandContext): Promise<string> {
+    if (!this.agentsReady() || this.deps.isSelfChat === undefined) {
+      return "Multi-agente indisponível nesta build — atualize o bridge.";
+    }
+    const available = this.deps.availableAgents!;
+    const token = (args[0] ?? "").trim();
+    let agent: string | null = null;
+    if (/^\d+$/.test(token)) {
+      const idx = Number.parseInt(token, 10) - 1;
+      agent = available[idx] ?? null;
+    } else if (available.includes(token.toLowerCase())) {
+      agent = token.toLowerCase();
+    }
+    if (agent === null) {
+      return `Agente inválido: "${token}". Use /agents para ver a lista.`;
+    }
+    const targetQuery = args.slice(1).join(" ").trim();
+    const target = targetQuery ? this.resolveChatTarget(targetQuery) : ctx.chatJid;
+    if (!target) {
+      return `Chat não encontrado: "${targetQuery}". Use número, JID ou nome registrado.`;
+    }
+    if (this.deps.isSelfChat(target)) {
+      return "O self-chat do dono é SEMPRE Eduarda — não pode ser reatribuído.";
+    }
+    this.deps.setAgentFor!(target, agent);
+    this.deps.store.logConfigChange(ctx.senderJid, "agent.assign", `${target} agent=${agent}`);
+    const drop = this.deps.dropChatSession;
+    if (drop !== undefined) {
+      try {
+        await drop(target); // sessão nova no próximo prompt (evita histórico cruzado)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return `Agente ${agentDisplay(agent)} atribuído ao chat ${target}, mas houve erro ao descartar a sessão: ${msg}`;
+      }
+    }
+    return `Agente ${agentDisplay(agent)} atribuído ao chat ${target}.`;
   }
 
   // ---- reload ----

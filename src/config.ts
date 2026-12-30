@@ -64,6 +64,12 @@ export type Config = {
    * mensagens DESATIVADO — o log no SQLite continua sempre.
    */
   historyUrl: string;
+  /**
+   * Diretório dos agentes atribuíveis (env AGENTS_DIR; default
+   * ~/.config/opencode/agents). SOMENTE primeiro nível (*.md) — subdirs
+   * (ex. agro/, dev/) NÃO são atribuíveis via /assign.
+   */
+  agentsDir: string;
 };
 
 export type WhisperConfig = {
@@ -97,9 +103,9 @@ const DEFAULT_GROUP_NAME = "IA";
 export const RESPONSE_MARKER = "*Padmé :*";
 
 /** Aplica o marcador uma única vez (idempotente), com linha em branco após ele. */
-export function withResponseMarker(text: string): string {
-  if (text === "" || text.startsWith(RESPONSE_MARKER)) return text;
-  return `${RESPONSE_MARKER}\n\n${text}`;
+export function withResponseMarker(text: string, marker: string = RESPONSE_MARKER): string {
+  if (text === "" || text.startsWith(marker)) return text;
+  return `${marker}\n\n${text}`;
 }
 
 function required(env: Record<string, string | undefined>, name: string): string {
@@ -262,6 +268,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     promptMediaTimeoutMs: intEnv(env, "PROMPT_MEDIA_TIMEOUT_MS", 240_000),
     mediaVideoFrames: intEnv(env, "MEDIA_VIDEO_FRAMES", 3),
     historyUrl: env.HISTORY_URL?.trim() ?? "",
+    agentsDir: expandHome(env.AGENTS_DIR?.trim() || "~/.config/opencode/agents"),
     whisper: {
       enabled: boolEnv(env, "WHISPER_ENABLED"),
       timeoutMs: intEnv(env, "WHISPER_TIMEOUT_MS", 120_000),

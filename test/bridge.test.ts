@@ -228,7 +228,7 @@ describe("startBridge — caminho crítico", () => {
     expect(sent).toHaveLength(0);
   });
 
-  it("anti-eco por prefixo: inbound começando com *Padmé :* é descartado mesmo com fromMe=false", async () => {
+  it("anti-eco por prefixo: fromMe com *Padmé :* é descartado; CONTATO REAL (fromMe=false) com prefixo NÃO é descartado (multi-agente: fromMe é a condição primária)", async () => {
     const cfg = makeConfig();
     const store = makeStore();
     const { adapter, sent, feed } = makeFakeAdapter();
@@ -236,20 +236,30 @@ describe("startBridge — caminho crítico", () => {
     const logger = makeFakeLogger();
 
     startBridge({ config: cfg, store, adapter, opencode: oc.opencode, logger });
-    feed(msg({ fromMe: false, id: "eco-prefixo", text: "*Padmé :*\n\nresposta que voltou" }));
+    // feat/multiagente-padme: o descarte por prefixo é gated em fromMe —
+    // eco de verdade é fromMe; contato real com texto parecido vira prompt.
+    feed(msg({ fromMe: true, id: "eco-prefixo", text: "*Padmé :*\n\nresposta que voltou" }));
     await new Promise((r) => setTimeout(r, 30));
 
     expect(oc.prompts).toHaveLength(0);
     expect(sent).toHaveLength(0);
     expect(logger.info).toHaveBeenCalledWith(
       expect.objectContaining({ chatJid: cfg.groupJid, id: "eco-prefixo" }),
-      "mensagem descartada: eco (prefixo Padmé)",
+      "mensagem descartada: eco (prefixo de agente)",
     );
+
+    // Contato real (fromMe=false) com o MESMO prefixo NÃO é descartado.
+    feed(msg({ fromMe: false, id: "eco-prefixo-real", text: "*Padmé :*\n\nresposta que voltou" }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(oc.prompts).toHaveLength(1);
+
+    // Libera a fila do chat (o prompt pendente bloqueia o próximo job).
+    oc.resolvePrompt("ok");
 
     // Mensagem sem o marcador segue o fluxo normal (vira prompt)
     feed(msg({ fromMe: false, id: "normal-1", text: "mensagem normal do dono" }));
-    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
-    expect(oc.prompts[0]?.text).toBe("mensagem normal do dono");
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(2));
+    expect(oc.prompts.map((p) => p.text)).toContain("mensagem normal do dono");
   });
 
   it("resposta enviada pela bridge sai prefixada com *Padmé :*", async () => {
@@ -697,10 +707,10 @@ describe("roteamento multi-chat (startBridge)", () => {
     await vi.waitFor(() => expect(replies).toEqual(["/status"]));
     await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
     expect(oc.prompts[0]?.text).toBe("listar arquivos");
-    await vi.waitFor(() => expect(sent.some((s) => s.chatJid === SELF_CHAT_JID && s.text === "*Padmé :*\n\nstatus: ok")).toBe(true));
+    await vi.waitFor(() => expect(sent.some((s) => s.chatJid === SELF_CHAT_JID && s.text === "*Eduarda :*\n\nstatus: ok")).toBe(true));
     // resposta do prompt volta ao SELF-CHAT (chat de origem), não ao grupo
     oc.resolvePrompt("resp self");
-    await vi.waitFor(() => expect(sent.some((s) => s.chatJid === SELF_CHAT_JID && s.text === "*Padmé :*\n\nresp self")).toBe(true));
+    await vi.waitFor(() => expect(sent.some((s) => s.chatJid === SELF_CHAT_JID && s.text === "*Eduarda :*\n\nresp self")).toBe(true));
   });
 
   it("eco no self-chat (fromMe + id no cache de enviados) é descartado", async () => {
