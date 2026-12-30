@@ -789,11 +789,41 @@ export async function main(opts: {
     }
   });
 
+  // Anti-eco por id (ciclo 2): todo sendMessage do bridge grava os ids
+  // retornados pelo WAHA (POST /api/sendText → WAMessage.id) no cache.
+  // Movido para ANTES do handler de permissões (fix anti-eco 2026-12-30):
+  // o ciclo de permissão agora também registra no SentIds.
+  const sentIds = new SentIds();
+
+  // Fix anti-eco (bug 2026-12-30, self-chat do dono): o ciclo de permissão
+  // enviava CRU — sem marker e sem registro no SentIds — e a própria
+  // pergunta voltava pelo webhook (fromMe, sem marker) como se fosse
+  // mensagem do dono, spamando "Responda SIM, SEMPRE ou NÃO". Mesma
+  // disciplina do sendTo/idle-reply: marker DO AGENTE do chat de destino +
+  // ids/texto registrados no SentIds. Injetado como adapter do handler —
+  // permissions.ts continua sem importar bridge/config (testável).
+  const markedPermissionSend = async (chatJid: string, text: string) => {
+    const marked = withResponseMarker(
+      text,
+      responseMarkerFor(resolveAgentForChat(chatJid, { store, botJids: [config.botJid] })),
+    );
+    const result = await adapter.sendMessage(chatJid, marked);
+    sentIds.recordText(marked);
+    if (marked !== text) sentIds.recordText(text);
+    if (result && typeof result === "object") {
+      for (const id of result.ids ?? (result.id !== undefined ? [result.id] : [])) {
+        sentIds.record(id);
+      }
+    }
+    return result;
+  };
+
   // Caminho ÚNICO de respond (decisão final do gestor): o handler responde
   // via callback `respond` injetado (com guard de 1 POST por permissionID);
   // o wiring NÃO responde também pelo retorno de onPermissionAsked.
   const permissions: PermissionHandler = opts.permissions ?? new GroupPermissionHandler({
-    adapter,
+    // Adapter DECORADO (marker anti-eco + registro no SentIds) — ver acima.
+    adapter: { sendMessage: markedPermissionSend },
     groupJid,
     botName: config.botName,
     respond: (sessionID, permissionID, decision) =>
@@ -802,6 +832,8 @@ export async function main(opts: {
     // (ciclo 2, spike S2): casamento action+resource com o mesmo glob do
     // store (findAlwaysRule usa globMatches). Casa → auto-responde "always".
     alwaysCheck: (action, resource) => store.findAlwaysRule(action, resource) !== undefined,
+    // Nome do agente do chat na pergunta (fix B): mesma fonte do marker.
+    agentForChat: (chatJid) => resolveAgentForChat(chatJid, { store, botJids: [config.botJid] }),
   });
   opencode.subscribe((ev) => {
     // Fase B (decisão do Vicente): o ciclo de permissão acontece no CHAT DE
@@ -813,9 +845,6 @@ export async function main(opts: {
     );
   });
 
-  // Anti-eco por id (ciclo 2): todo sendMessage do bridge grava os ids
-  // retornados pelo WAHA (POST /api/sendText → WAMessage.id) no cache.
-  const sentIds = new SentIds();
   // Comandos de administração do dono (/owners, /chats, /status, /reload…).
   // reloadSession vive no bridge (cadeia da fila de prompts) — late binding:
   // o hook é preenchido assim que startBridge devolve o handle.

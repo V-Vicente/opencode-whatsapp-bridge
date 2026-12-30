@@ -2,6 +2,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { GroupPermissionHandler, permissionQuestionText } from "../src/permissions.js";
+import { matchesAnyResponseMarker, responseMarkerFor } from "../src/agents.js";
+import { withResponseMarker } from "../src/config.js";
+import { SentIds } from "../src/sent-ids.js";
 import type { PermissionEvent } from "../src/types.js";
 
 function ev(overrides: Partial<PermissionEvent> = {}): PermissionEvent {
@@ -11,18 +14,34 @@ function ev(overrides: Partial<PermissionEvent> = {}): PermissionEvent {
 function makeHarness(opts: {
   timeoutMs?: number;
   alwaysCheck?: (action: string, resource: string) => boolean;
+  agentForChat?: (chatJid: string) => string;
 } = {}) {
   const sent: Array<{ chatJid: string; text: string }> = [];
+  const sentIds = new SentIds();
   const respond = vi.fn(async () => {});
-  const adapter = { sendMessage: vi.fn(async (chatJid: string, text: string) => { sent.push({ chatJid, text }); }) };
+  // Mock do adapter DECORADO como o wiring real (fix anti-eco 2026-12-30):
+  // aplica withResponseMarker com o marker do agente do chat de destino e
+  // registra ids/texto no SentIds — mesma pattern do sendTo/idle-reply.
+  const adapter = {
+    sendMessage: vi.fn(async (chatJid: string, text: string) => {
+      const agent = opts.agentForChat?.(chatJid) ?? "padme";
+      const marked = withResponseMarker(text, responseMarkerFor(agent));
+      sent.push({ chatJid, text: marked });
+      sentIds.recordText(marked);
+      if (marked !== text) sentIds.recordText(text);
+      for (const id of [`true_${chatJid}_MSGID`]) sentIds.record(id);
+      return { ids: [`true_${chatJid}_MSGID`] };
+    }),
+  };
   const handler = new GroupPermissionHandler({
     adapter,
     groupJid: "1203630@g.us",
     timeoutMs: opts.timeoutMs,
     respond,
     ...(opts.alwaysCheck ? { alwaysCheck: opts.alwaysCheck } : {}),
+    ...(opts.agentForChat ? { agentForChat: opts.agentForChat } : {}),
   });
-  return { sent, respond, adapter, handler };
+  return { sent, sentIds, respond, adapter, handler };
 }
 
 beforeEach(() => {
@@ -445,5 +464,77 @@ describe("GroupPermissionHandler — chat de origem (chatJid por pendente)", () 
     expect(await promise).toBe("always");
     expect(adapter.sendMessage).not.toHaveBeenCalled();
     expect(respond).toHaveBeenCalledWith("ses1", "p1", "always");
+  });
+});
+
+// ---- Fix anti-eco (bug produção 2026-12-30): ciclo de permissão com marker
+// anti-eco + registro no SentIds + nome do agente do chat na pergunta ----
+
+describe("fix anti-eco do ciclo de permissão (2026-12-30)", () => {
+  it("pergunta sai com marker do agente do chat e texto registrado no SentIds", async () => {
+    const { handler, sent, sentIds } = makeHarness({ agentForChat: () => "eduarda" });
+    const promise = handler.onPermissionAsked(ev());
+    await vi.advanceTimersByTimeAsync(1);
+    handler.onOwnerMessage("SIM");
+    await promise;
+
+    const question = sent[0]!;
+    expect(question.text.startsWith("*Eduarda :*\n\n")).toBe(true);
+    expect(question.text).toContain("pede permissão");
+    // Anti-eco por texto: eco idêntico é reconhecido como enviado pela bridge.
+    expect(sentIds.isEchoText(question.text)).toBe(true);
+    // Anti-eco por id: id devolvido pelo adapter foi registrado.
+    expect(sentIds.isEcho(`true_${question.chatJid}_MSGID`)).toBe(true);
+  });
+
+  it("re-deliver fromMe da pergunta (com marker) é descartada como eco", async () => {
+    const { handler, sent } = makeHarness({ agentForChat: () => "eduarda" });
+    const promise = handler.onPermissionAsked(ev());
+    await vi.advanceTimersByTimeAsync(1);
+    const marked = sent[0]!.text;
+    handler.onOwnerMessage("SIM"); // fecha o ciclo
+    await promise;
+
+    // O classificador do bridge (matchesAnyResponseMarker) reconhece a
+    // pergunta re-entregue como eco — nunca vira prompt do dono.
+    expect(matchesAnyResponseMarker(marked)).toBe(true);
+    // E a resposta do dono NUNCA tem marker (anti-eco por prefixo não a descarta).
+    expect(matchesAnyResponseMarker("SIM")).toBe(false);
+  });
+
+  it("aviso de resposta inválida e confirmação também vão marcados e registrados", async () => {
+    const { handler, sent, sentIds } = makeHarness({ agentForChat: () => "eduarda" });
+    const promise = handler.onPermissionAsked(ev());
+    await vi.advanceTimersByTimeAsync(1);
+    handler.onOwnerMessage("blz");
+    await vi.advanceTimersByTimeAsync(1);
+    handler.onOwnerMessage("NÃO");
+    await promise;
+
+    for (const msg of sent) {
+      expect(msg.text.startsWith("*Eduarda :*\n\n")).toBe(true);
+      expect(sentIds.isEchoText(msg.text)).toBe(true);
+    }
+  });
+
+  it("pergunta no chat com agente atribuído mostra o nome do agente", async () => {
+    const { handler, sent } = makeHarness({ agentForChat: (jid) => (jid === "551199@s.whatsapp.net" ? "eduarda" : "padme") });
+    const promise = handler.onPermissionAsked(ev(), "551199@s.whatsapp.net");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent[0]?.text).toContain("🔐 Eduarda pede permissão");
+    expect(sent[0]?.text.startsWith("*Eduarda :*")).toBe(true);
+    handler.onOwnerMessage("SIM");
+    await promise;
+  });
+
+  it("fallback groupJid (sem chatJid) mantém botName na pergunta", async () => {
+    const { handler, sent } = makeHarness({ agentForChat: () => "eduarda" });
+    const promise = handler.onPermissionAsked(ev()); // sem chatJid → grupo
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent[0]?.chatJid).toBe("1203630@g.us");
+    expect(sent[0]?.text).toContain("🔐 OpenCode pede permissão");
+    expect(sent[0]?.text).not.toContain("Eduarda pede permissão");
+    handler.onOwnerMessage("SIM");
+    await promise;
   });
 });

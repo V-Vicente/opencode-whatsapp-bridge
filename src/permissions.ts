@@ -24,6 +24,7 @@
 //   `originAgent` preenchido (resolvedor no cliente, spike S1): a pergunta
 //   no grupo indica QUEM pediu; a resposta vai ao sessionID DO EVENTO
 //   (pai ou filho — mesmo POST /permission/{rid}/reply).
+import { agentDisplay } from "./agents.js";
 import { parseDecision } from "./decisions.js";
 import type { ChannelAdapter, PermissionHandler } from "./bridge.js";
 import type { PermissionDecision, PermissionEvent } from "./types.js";
@@ -40,6 +41,7 @@ export function permissionQuestionText(
   ev: PermissionEvent,
   timeoutMs: number,
   botName = "OpenCode",
+  agentName?: string,
 ): string {
   const subject = describePermission(ev).slice(0, 100);
   const seconds = Math.round(timeoutMs / 1000);
@@ -48,7 +50,11 @@ export function permissionQuestionText(
   if (typeof ev.originAgent === "string" && ev.originAgent !== "") {
     return `🔐 ${ev.originAgent} (subagente) quer executar: ${subject} — responda SIM/NÃO/SEMPRE (${seconds}s)`;
   }
-  return `🔐 ${botName} pede permissão: ${subject}\nResponda SIM (1x), SEMPRE (sempre) ou NÃO (negar). Timeout: ${seconds}s = NÃO.`;
+  // Sessão principal (fix anti-eco 2026-12-30): identifica QUEM pedi usando
+  // o agente do chat de origem (resolveAgentForChat injetado pelo wiring);
+  // sem agente resolvido (fallback groupJid) mantém o botName.
+  const who = agentName !== undefined && agentName !== "" ? agentDisplay(agentName) : botName;
+  return `🔐 ${who} pede permissão: ${subject}\nResponda SIM (1x), SEMPRE (sempre) ou NÃO (negar). Timeout: ${seconds}s = NÃO.`;
 }
 
 export type RespondFn = (
@@ -84,6 +90,12 @@ export class GroupPermissionHandler implements PermissionHandler {
    * auto-responde (comportamento MVP).
    */
   private readonly alwaysCheck: ((action: string, resource: string) => boolean) | undefined;
+  /**
+   * Agente do chat de origem (fix anti-eco 2026-12-30): injetado pelo wiring
+   * com resolveAgentForChat parcial — a pergunta de sessão principal diz
+   * QUEM pedi (mesmo resolvedor do marker anti-eco). Ausente → botName.
+   */
+  private readonly agentForChat: ((chatJid: string) => string) | undefined;
 
   private pending: Pending | null = null;
   private queue: Promise<void> = Promise.resolve();
@@ -95,12 +107,14 @@ export class GroupPermissionHandler implements PermissionHandler {
     botName?: string;
     respond: RespondFn;
     alwaysCheck?: (action: string, resource: string) => boolean;
+    agentForChat?: (chatJid: string) => string;
   }) {
     this.adapter = deps.adapter;
     this.groupJid = deps.groupJid;
     this.alwaysCheck = deps.alwaysCheck;
     const envTimeout = Number(process.env.PERMISSION_TIMEOUT_MS);
     this.timeoutMs = deps.timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : DEFAULT_TIMEOUT_MS);
+    this.agentForChat = deps.agentForChat;
     this.botName = deps.botName ?? "OpenCode";
     this.respond = deps.respond;
   }
@@ -132,7 +146,8 @@ export class GroupPermissionHandler implements PermissionHandler {
       await this.respond(ev.sessionID, ev.permissionID, "always");
       return "always";
     }
-    const text = permissionQuestionText(ev, this.timeoutMs, this.botName);
+    const agentName = chatJid !== undefined ? this.agentForChat?.(chatJid) : undefined;
+    const text = permissionQuestionText(ev, this.timeoutMs, this.botName, agentName);
     await this.notify(text, chatJid);
 
     return new Promise<PermissionDecision>((resolve) => {
