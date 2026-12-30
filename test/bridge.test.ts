@@ -1184,7 +1184,7 @@ describe("reloadSession (startBridge — /reload)", () => {
       // wiring igual ao index.ts: hook mutável preenchido após startBridge
       reloadSession: (chatJid) => hook.fn!(chatJid),
     });
-    const hook: { fn?: (chatJid: string) => Promise<string> } = {};
+    const hook: { fn?: () => Promise<number> } = {};
     const handle = startBridge({ config: cfg, store, adapter, opencode: oc.opencode, commands, logger: makeFakeLogger() });
     hook.fn = handle.reloadSession;
 
@@ -1281,11 +1281,12 @@ describe("resetSession (startBridge — /reset)", () => {
       store,
       waha: { listChats: async () => [] },
       config: cfg,
-      resetSession: (chatJid) => hook.fn!(chatJid),
+      resetAllSessions: () => hook.fn!(),
+      isSelfChat: (jid) => handle !== undefined && handle.isSelfChatJid(jid),
     });
     const hook: { fn?: (chatJid: string) => Promise<string> } = {};
     const handle = startBridge({ config: cfg, store, adapter, opencode: oc.opencode, commands, logger: makeFakeLogger() });
-    hook.fn = handle.resetSession;
+    hook.fn = handle.resetAllSessions;
 
     // mensagem normal cria a sessão
     feed(msg({ chatJid: cfg.groupJid, senderJid: cfg.ownerJids[0]!, id: "n1", text: "olá" }));
@@ -1303,6 +1304,75 @@ describe("resetSession (startBridge — /reset)", () => {
       ).toBe("sess-1"),
     );
     expect(oc.created).toHaveLength(1); // nenhuma sessão nova criada
+  });
+});
+
+// ---- resetAllSessions (/reset global — feat/reset-global-selfchat) ----
+//
+// /reset agora derruba TODAS as sessões do store (self-chat do dono, guard
+// no commands.ts). Mesma mecânica do drop por chat (job na cadeia da fila).
+// Sessão que falha individualmente não derruba o lote: loga, desconta, segue.
+describe("resetAllSessions (startBridge — /reset global)", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "wa-bridge-reset-all-"));
+  });
+
+  afterEach(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function makeStore() {
+    return new BridgeStore(join(tmpDir, `db-${Math.random().toString(36).slice(2)}.sqlite3`));
+  }
+
+  it("(a) derruba todas as sessões do store e devolve a contagem real", async () => {
+    const cfg = makeConfig();
+    const store = makeStore();
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const handle = startBridge({ config: cfg, store, adapter, opencode: oc.opencode, logger: makeFakeLogger() });
+
+    // duas sessões reais (dois chats)
+    feed(msg({ chatJid: cfg.groupJid, senderJid: cfg.ownerJids[0]!, id: "a1", text: "um" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    oc.resolvePrompt("ok");
+    // segunda sessão em outro chat (upsert direto — o alvo é o lote do store)
+    store.upsertSession("outro@s.whatsapp.net", "ses-outro");
+    expect(store.listSessions()).toHaveLength(2);
+
+    const n = await handle.resetAllSessions();
+    expect(n).toBe(2);
+    expect(store.listSessions()).toEqual([]);
+    void handle.stop();
+  });
+
+  it("(e) falha individual num drop não derruba o lote: desconta da contagem e segue", async () => {
+    const cfg = makeConfig();
+    const store = makeStore();
+    const { adapter, feed } = makeFakeAdapter();
+    const oc = makeFakeOpencode();
+    const handle = startBridge({ config: cfg, store, adapter, opencode: oc.opencode, logger: makeFakeLogger() });
+
+    feed(msg({ chatJid: cfg.groupJid, senderJid: cfg.ownerJids[0]!, id: "b1", text: "um" }));
+    await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
+    oc.resolvePrompt("ok");
+    store.upsertSession("outro@s.whatsapp.net", "ses-fantasma");
+
+    // corrompe UMA linha: deleteSession dessa chatJid lança (sessão fantasma
+    // / estado inconsistente) — o lote segue e a contagem desconta.
+    const originalDelete = store.deleteSession.bind(store);
+    store.deleteSession = (chatJid: string): boolean => {
+      if (chatJid === "outro@s.whatsapp.net") throw new Error("drop falhou");
+      return originalDelete(chatJid);
+    };
+
+    const n = await handle.resetAllSessions();
+    expect(n).toBe(1); // só o chat do grupo caiu
+    expect(store.getSession(cfg.groupJid)?.sessionId).toBeUndefined();
+    expect(store.getSession("outro@s.whatsapp.net")?.sessionId).toBe("ses-fantasma");
+    void handle.stop();
   });
 });
 

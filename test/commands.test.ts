@@ -328,20 +328,23 @@ describe("AdminCommands /reload", () => {
   });
 });
 
-describe("AdminCommands /reset (owner-only)", () => {
+describe("AdminCommands /reset (global, self-chat do dono)", () => {
   let dir: string;
   let store: BridgeStore;
-  let calls: string[];
-  let resetSession: (chatJid: string) => Promise<string>;
+  let resetAllCalls: number;
+  let resetAllSessions: () => Promise<number>;
+  const SELF_JID = "5511999999999@s.whatsapp.net";
 
   beforeEach(() => {
     dir = mkdtempSync(path.join(tmpdir(), "wa-bridge-reset-"));
     store = new BridgeStore(path.join(dir, "bridge.sqlite3"));
     store.addOwner("5511999999999@s.whatsapp.net");
-    calls = [];
-    resetSession = async (chatJid) => {
-      calls.push(chatJid);
-      return "Sessão do chat reiniciada.";
+    resetAllCalls = 0;
+    resetAllSessions = async () => {
+      resetAllCalls += 1;
+      const n = store.listSessions().length;
+      for (const row of store.listSessions()) store.deleteSession(row.chatJid);
+      return n;
     };
   });
 
@@ -350,49 +353,77 @@ describe("AdminCommands /reset (owner-only)", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function make(deps: { resetSession?: (chatJid: string) => Promise<string> } = {}) {
+  function make(
+    deps: {
+      resetAllSessions?: () => Promise<number>;
+      isSelfChat?: (chatJid: string) => boolean;
+    } = {},
+  ) {
     return new AdminCommands({
       store,
       waha: { listChats: async () => [] },
       config: fakeConfig,
-      resetSession,
+      resetAllSessions,
+      isSelfChat: (jid) => jid === SELF_JID,
       ...deps,
     });
   }
 
-  it("dono: executa resetSession(chatJid) e devolve a confirmação (sem marcador)", async () => {
-    const res = await make().handleCommand("/reset", makeCtx());
-    expect(calls).toEqual([makeCtx().chatJid]);
-    expect(res).toEqual({ handled: true, reply: "Sessão do chat reiniciada." });
+  it("(a) dono no self-chat: derruba TODAS as sessões do store e responde com a contagem", async () => {
+    store.upsertSession("111@s.whatsapp.net", "ses_a");
+    store.upsertSession("222@s.whatsapp.net", "ses_b");
+    const res = await make().handleCommand("/reset", makeCtx({ chatJid: SELF_JID, isAutoChat: true }));
+    expect(resetAllCalls).toBe(1);
+    expect(store.listSessions()).toEqual([]);
+    expect(res).toEqual({ handled: true, reply: "2 sessões resetadas." });
   });
 
-  it("não-dono (mesmo em chat autorizado): DENIED_REPLY e resetSession NÃO é chamada", async () => {
-    const res = await make().handleCommand("/reset", makeCtx({ isOwner: false, senderJid: "777@lid" }));
+  it("(a2) dono no self-chat sem nenhuma sessão: resposta de vazio", async () => {
+    const res = await make().handleCommand("/reset", makeCtx({ chatJid: SELF_JID, isAutoChat: true }));
+    expect(resetAllCalls).toBe(1);
+    expect(res).toEqual({ handled: true, reply: "Nenhuma sessão ativa para resetar." });
+  });
+
+  it("(b) dono em chat comum (não self-chat): recusa com mensagem de uso, resetAllSessions NÃO é chamada, sessões intactas", async () => {
+    store.upsertSession("111@s.whatsapp.net", "ses_a");
+    const res = await make().handleCommand("/reset", makeCtx({ chatJid: "111@s.whatsapp.net" }));
+    expect(resetAllCalls).toBe(0);
+    expect(store.listSessions()).toHaveLength(1);
+    expect(res.handled).toBe(true);
+    expect(res.reply).toContain("self-chat");
+    expect(res.reply).toContain("TODAS");
+  });
+
+  it("(c) não-dono (mesmo no self-chat): DENIED_REPLY padrão e nada é resetado", async () => {
+    store.upsertSession("111@s.whatsapp.net", "ses_a");
+    const res = await make().handleCommand("/reset", makeCtx({ chatJid: SELF_JID, senderJid: "777@lid", isOwner: false }));
     expect(res).toEqual({ handled: true, reply: "Apenas o dono pode usar comandos." });
-    expect(calls).toEqual([]);
+    expect(resetAllCalls).toBe(0);
+    expect(store.listSessions()).toHaveLength(1);
   });
 
-  it("sem resetSession nas deps: reply de erro claro (opcional-nullable)", async () => {
-    const res = await make({ resetSession: undefined }).handleCommand("/reset", makeCtx());
+  it("sem resetAllSessions/isSelfChat nas deps: reply de erro claro (opcional-nullable)", async () => {
+    const res = await make({ resetAllSessions: undefined }).handleCommand("/reset", makeCtx({ chatJid: SELF_JID }));
     expect(res.handled).toBe(true);
     expect(res.reply).toContain("indisponível");
-    expect(calls).toEqual([]);
+    const res2 = await make({ isSelfChat: undefined }).handleCommand("/reset", makeCtx({ chatJid: SELF_JID }));
+    expect(res2.handled).toBe(true);
+    expect(res2.reply).toContain("indisponível");
   });
 
-  it("resetSession rejeita → reply de erro claro, sem crash", async () => {
+  it("resetAllSessions rejeita → reply de erro claro, sem crash", async () => {
     const res = await make({
-      resetSession: async () => {
+      resetAllSessions: async () => {
         throw new Error("boom");
       },
-    }).handleCommand("/reset", makeCtx());
+    }).handleCommand("/reset", makeCtx({ chatJid: SELF_JID }));
     expect(res.handled).toBe(true);
     expect(res.reply).toContain("Erro");
     expect(res.reply).toContain("boom");
   });
 
-  it("/help lista /reset ao lado do /reload", async () => {
+  it("(f) /help lista /reset com a semântica nova (global, self-chat)", async () => {
     const res = await make().handleCommand("/help", makeCtx());
-    expect(res.reply).toContain("/reset");
-    expect(res.reply).toContain("/reload");
+    expect(res.reply).toContain("/reset — reseta todas as sessões (self-chat do dono)");
   });
 });

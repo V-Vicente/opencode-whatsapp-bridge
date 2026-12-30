@@ -150,6 +150,15 @@ export type BridgeHandle = {
    */
   resetSession(chatJid: string): Promise<string>;
   /**
+   * /reset GLOBAL (feat/reset-global-selfchat): derruba TODAS as sessões do
+   * store (mesma mecânica do drop por chat — job na cadeia da fila de cada
+   * chat). Retorna a contagem de sessões derrubadas com sucesso; falha
+   * individual num drop NÃO derruba o lote (loga, desconta, segue).
+   * Roteamento de agentes (chat_agents) é intocado — cada chat recria a
+   * sessão com o agente atribuído/default no próximo prompt (ensureSession).
+   */
+  resetAllSessions(): Promise<number>;
+  /**
    * Multi-agente: true quando o chat é o self-chat do bot (QUALQUER forma do
    * JID — botJids resolve no boot). Usado no wiring de /assign (recusa).
    */
@@ -1207,10 +1216,31 @@ export function startBridge(deps: {
     return dropChatSession(chatJid, "/reset", RESET_REMOVED, RESET_NONE);
   }
 
+  /** /reset GLOBAL: itera as sessões do store e derruba cada uma com a MESMA
+   * mecânica do drop por chat (dropChatSession — job na cadeia da fila). Um
+   * drop que rejeita não aborta o lote: loga warn e desconta da contagem.
+   * chat_agents não é tocado — o ensureSession recria cada sessão com o
+   * agente atribuído/default no próximo prompt. */
+  async function resetAllSessions(): Promise<number> {
+    const rows = store.listSessions();
+    let ok = 0;
+    for (const row of rows) {
+      try {
+        await dropChatSession(row.chatJid, "/reset", RESET_REMOVED, RESET_NONE);
+        ok += 1;
+      } catch (err) {
+        logger?.warn({ err, chatJid: row.chatJid, origem: "/reset" }, "reset global: falha ao derrubar sessão (lote segue)");
+      }
+    }
+    logger?.info({ total: rows.length, resetadas: ok, origem: "/reset" }, "reset global de sessões");
+    return ok;
+  }
+
   return {
     stop: () => adapter.stop(),
     reloadSession,
     resetSession,
+    resetAllSessions,
     isSelfChatJid: (jid: string): boolean => multiChat && isSelfChatAny(jid, [...botJids]),
     agentForChat: (jid: string): string => resolveAgentForChat(jid, { store, botJids: [...botJids] }),
   };

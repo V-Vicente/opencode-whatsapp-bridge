@@ -820,7 +820,10 @@ export async function main(opts: {
   // reloadSession vive no bridge (cadeia da fila de prompts) — late binding:
   // o hook é preenchido assim que startBridge devolve o handle.
   const reloadHook: { fn?: (chatJid: string) => Promise<string> } = {};
-  const resetHook: { fn?: (chatJid: string) => Promise<string> } = {};
+  // dropChatSession (por chat — /assign) e resetAllSessions (global — /reset)
+  // são hooks SEPARADOS: assinaturas distintas, late binding pós-startBridge.
+  const dropHook: { fn?: (chatJid: string) => Promise<string> } = {};
+  const resetAllHook: { fn?: () => Promise<number> } = {};
   // Multi-agente (feat/multiagente-padme): hooks preenchidos pós-startBridge
   // (botJids do bridge incluem me.id/me.lid — aqui só o BOT_JID do env).
   const agentsHook: {
@@ -855,10 +858,12 @@ export async function main(opts: {
       if (fn === undefined) return Promise.reject(new Error("reload indisponível nesta build"));
       return fn(chatJid);
     },
-    resetSession: (chatJid) => {
-      const fn = resetHook.fn;
+    // /reset GLOBAL (feat/reset-global-selfchat): derruba TODAS as sessões —
+    // a guarda de escopo (owner + self-chat do dono) vive no commands.ts.
+    resetAllSessions: () => {
+      const fn = resetAllHook.fn;
       if (fn === undefined) return Promise.reject(new Error("reset indisponível nesta build"));
-      return fn(chatJid);
+      return fn();
     },
     availableAgents,
     isSelfChat: (chatJid) => agentsHook.isSelfChat?.(chatJid) ?? false,
@@ -870,7 +875,7 @@ export async function main(opts: {
       resolveChatAgentInfo(chatJid, { store, botJids: [config.botJid] }),
     setAgentFor: (chatJid, agent) => store.setAgentFor(chatJid, agent),
     dropChatSession: (chatJid) => {
-      const fn = resetHook.fn;
+      const fn = dropHook.fn;
       if (fn === undefined) return Promise.reject(new Error("drop indisponível nesta build"));
       return fn(chatJid);
     },
@@ -953,7 +958,8 @@ export async function main(opts: {
   }
   const bridge = startBridge({ config, store, adapter, opencode, permissions, commands, sentIds, media, messageLog, logger });
   reloadHook.fn = bridge.reloadSession;
-  resetHook.fn = bridge.resetSession;
+  dropHook.fn = bridge.resetSession; // drop por chat (/assign) — mesma mecânica do /reload/reset
+  resetAllHook.fn = bridge.resetAllSessions;
   agentsHook.isSelfChat = (jid) => bridge.isSelfChatJid(jid);
   agentsHook.currentAgent = (jid) => bridge.agentForChat(jid);
   logger.info("bridge iniciado");

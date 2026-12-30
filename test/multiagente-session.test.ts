@@ -119,3 +119,56 @@ describe("M2 — sessão com agente", () => {
     expect(oc.created[0]?.agent).toBe("eduarda");
   });
 });
+
+// (d) feat/reset-global-selfchat: após o reset global, o chat recria a sessão
+// com o agente ATRIBUÍDO (roteamento chat_agents intocado — ensureSession).
+describe("reset global — sessão nova mantém agente atribuído", () => {
+  let dir: string;
+  let store: BridgeStore;
+  let config: ReturnType<typeof loadConfig>;
+  let fake: ReturnType<typeof makeFakeAdapter>;
+  let oc: ReturnType<typeof makeFakeOpencode>;
+  let handle: ReturnType<typeof startBridge>;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "multiagente-reset-"));
+    store = new BridgeStore(join(dir, "bridge.sqlite3"));
+    config = loadConfig({
+      WAHA_API_KEY: "k",
+      GROUP_JID: "1203630@g.us",
+      OWNER_JIDS: "559999999999@s.whatsapp.net",
+      BOT_JID: "559999999999",
+      PERMISSION_MODE: "ask",
+    });
+    fake = makeFakeAdapter();
+    oc = makeFakeOpencode();
+    handle = startBridge({
+      config,
+      store,
+      adapter: fake.adapter,
+      opencode: oc.opencode,
+      sentIds: new SentIds(),
+      logger: makeFakeLogger(),
+    });
+  });
+  afterEach(() => {
+    void handle.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("resetAllSessions derruba tudo; próximo prompt cria sessão NOVA com agent=atribuído", async () => {
+    store.setAgentFor("1203630@g.us", "eduarda");
+    fake.feed({ id: "r1", chatJid: "1203630@g.us", senderJid: "559999999999@s.whatsapp.net", fromMe: false, text: "antes do reset", timestamp: Date.now() });
+    await vi.waitFor(() => expect(oc.created).toHaveLength(1));
+    oc.resolvePrompt("ok"); // libera a cadeia da fila antes do reset
+    const n = await handle.resetAllSessions();
+    expect(n).toBe(1);
+    expect(store.listSessions()).toEqual([]);
+
+    fake.feed({ id: "r2", chatJid: "1203630@g.us", senderJid: "559999999999@s.whatsapp.net", fromMe: false, text: "depois do reset", timestamp: Date.now() });
+    await vi.waitFor(() => expect(oc.created).toHaveLength(2));
+    // 2ª createSession = sessão NOVA (não reuso da sess-1 derrubada)
+    const criada = oc.created[1] as { agent?: string } | undefined;
+    expect(criada?.agent).toBe("eduarda");
+  });
+});

@@ -66,11 +66,13 @@ export type AdminCommandsDeps = {
    */
   reloadSession?: (chatJid: string) => Promise<string>;
   /**
-   * /reset (owner-only): reinicia a sessão do chat (injetada pelo bridge —
-   * mesma mecânica do /reload: job na fila de prompts). Opcional: build sem
-   * wiring responde erro claro em vez de quebrar.
+   * /reset (global, feat/reset-global-selfchat): derruba TODAS as sessões
+   * gerenciadas pelo bridge (injetada pelo bridge — resetAllSessions, mesma
+   * mecânica de fila do /reload, itera o store). Retorna a CONTAGEM de
+   * sessões derrubadas com sucesso. Opcional: build sem wiring responde erro
+   * claro em vez de quebrar.
    */
-  resetSession?: (chatJid: string) => Promise<string>;
+  resetAllSessions?: () => Promise<number>;
   /**
    * Store dos modos do auto-chat (injetado; testes usam fake). Default: o
    * BridgeStore em `store` (que, pós-integração do Dev A, implementa ModesStore).
@@ -215,7 +217,7 @@ const HELP = [
   "/agents — agentes disponíveis + o agente atual deste chat",
   "/assign <id|nome> [chat|nome] — atribui agente ao chat (troca vale no próximo prompt)",
   "/reload — recarrega a sessão do chat (contexto novo)",
-  "/reset — reinicia a sessão do chat (histórico zerado; só dono)",
+  "/reset — reseta todas as sessões (self-chat do dono)",
   "/chat status — modo do bot + conversas autorizadas",
   "/chat allow <número|nome> [conversar|completo] — promo/rebaixa access",
   "(novos chats nascem com access 'chat' — sem execução; promoção manual via /chat allow)",
@@ -319,9 +321,11 @@ export class AdminCommands {
         return { handled: true, reply: await this.assignAgent(args, ctx) };
       }
       case "reset": {
-        // /reset é comando de DONO (fica depois da guarda global de dono —
-        // não-dono recebe DENIED_REPLY e a sessão permanece intacta).
-        return { handled: true, reply: await this.reset(ctx.chatJid) };
+        // /reset é comando de DONO (guarda global acima — não-dono recebe
+        // DENIED_REPLY e nada é resetado) E só vale no SELF-CHAT do dono:
+        // o efeito é GLOBAL (derruba todas as sessões), então num chat comum
+        // — mesmo sendo dono — recusa com mensagem de uso.
+        return { handled: true, reply: await this.reset(ctx) };
       }
       case "revoke": {
         const pattern = args.join(" ").trim();
@@ -594,16 +598,29 @@ export class AdminCommands {
 
   // ---- reset ----
 
-  private async reset(chatJid: string): Promise<string> {
-    const resetSession = this.deps.resetSession;
-    if (resetSession === undefined) {
+  /**
+   * /reset GLOBAL (feat/reset-global-selfchat): só no self-chat do dono
+   * (isSelfChat — botJids, regra de agents.ts/bridge). Derruba TODAS as
+   * sessões do store via resetAllSessions (injetada pelo bridge) e responde
+   * com a contagem real. 0 sessões → "Nenhuma sessão ativa para resetar."
+   * (mais claro que "0 sessões resetadas." — não sugere ação executada).
+   */
+  private async reset(ctx: CommandContext): Promise<string> {
+    const isSelfChat = this.deps.isSelfChat;
+    const resetAll = this.deps.resetAllSessions;
+    if (isSelfChat === undefined || resetAll === undefined) {
       return "Reset indisponível nesta build — atualize o bridge.";
     }
+    if (!isSelfChat(ctx.chatJid)) {
+      return "/reset só funciona no seu self-chat — reseta TODAS as sessões.";
+    }
     try {
-      return await resetSession(chatJid);
+      const n = await resetAll();
+      if (n === 0) return "Nenhuma sessão ativa para resetar.";
+      return n === 1 ? "1 sessão resetada." : `${n} sessões resetadas.`;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      return `Erro ao reiniciar sessão: ${msg}`;
+      return `Erro ao reiniciar sessões: ${msg}`;
     }
   }
 
