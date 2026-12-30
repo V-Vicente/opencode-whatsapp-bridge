@@ -577,18 +577,37 @@ export class AdminCommands {
     if (this.deps.isSelfChat(target)) {
       return "O self-chat do dono é SEMPRE Eduarda — não pode ser reatribuído.";
     }
-    this.deps.setAgentFor!(target, agent);
-    this.deps.store.logConfigChange(ctx.senderJid, "agent.assign", `${target} agent=${agent}`);
+    // Fold NA ESCRITA (decisão do Vicente, fix PN ↔ LID): a mesma pessoa
+    // aparece como dois chats (PN e LID); roteamento é por JID exato, então
+    // gravamos a MESMA atribuição para todos os alias do contato. Grupos
+    // não têm alias (getAliasChatJids → []). A leitura segue SEM fold.
+    const aliases = this.deps.store.getAliasChatJids(target).filter((j) => j !== target);
+    const allTargets = [target, ...aliases];
+    for (const jid of allTargets) {
+      this.deps.setAgentFor!(jid, agent); // upsert idempotente
+    }
+    this.deps.store.logConfigChange(
+      ctx.senderJid,
+      "agent.assign",
+      `${allTargets.join(",")} agent=${agent}`,
+    );
     const drop = this.deps.dropChatSession;
     if (drop !== undefined) {
       try {
-        await drop(target); // sessão nova no próximo prompt (evita histórico cruzado)
+        // sessão nova no próximo prompt (evita histórico cruzado) — de CADA JID gravado
+        for (const jid of allTargets) await drop(jid);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return `Agente ${agentDisplay(agent)} atribuído ao chat ${target}, mas houve erro ao descartar a sessão: ${msg}`;
       }
     }
-    return `Agente ${agentDisplay(agent)} atribuído ao chat ${target}.`;
+    const aliasNote =
+      aliases.length === 0
+        ? ""
+        : aliases.length === 1
+          ? ` (+1 alias: ${aliases[0]})`
+          : ` (+${aliases.length} aliases: ${aliases.join(", ")})`;
+    return `Agente ${agentDisplay(agent)} atribuído ao chat ${target}${aliasNote}.`;
   }
 
   // ---- reload ----

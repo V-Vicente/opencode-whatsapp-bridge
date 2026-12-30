@@ -102,6 +102,94 @@ describe("/agents e /assign (multi-agente)", () => {
   });
 });
 
+// Regressão (fix assign-fold-aliases): a mesma pessoa aparece como DOIS
+// chats no WhatsApp/Baileys (PN @s.whatsapp.net e LID @lid). O roteamento é
+// chaveado por JID exato, então /assign num formulário só mudava o agente
+// de UM dos chats. Decisão do Vicente: fold NA ESCRITA — /assign grava a
+// mesma atribuição para TODOS os aliases do contato (leitura segue sem fold).
+describe("/assign com aliases PN ↔ LID (fold na escrita)", () => {
+  let dir: string;
+  let store: BridgeStore;
+  let commands: AdminCommands;
+  let dropped: string[];
+
+  const PN = "5521999998888@s.whatsapp.net";
+  const LID = "1999888777@lid";
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "multiagente-alias-"));
+    store = new BridgeStore(join(dir, "bridge.sqlite3"));
+    dropped = [];
+    commands = new AdminCommands({
+      store,
+      waha: fakeWaha,
+      config: fakeConfig,
+      availableAgents: ["padme", "eduarda", "agrinho"],
+      currentAgent: (chatJid) => store.getAgentFor(chatJid),
+      setAgentFor: (chatJid, agent) => store.setAgentFor(chatJid, agent),
+      isSelfChat: (chatJid) => chatJid.startsWith("559999999999"),
+      dropChatSession: async (chatJid) => {
+        dropped.push(chatJid);
+        return "sessão descartada";
+      },
+    });
+  });
+  afterEach(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("assign em chat PN grava a MESMA atribuição no LID alias (e derruba as 2 sessões)", async () => {
+    const persona = "5521999998888";
+    store.addChat(PN, "Bruno", persona);
+    store.addChatAlias(LID, "Bruno", "chat", persona);
+    const r = await commands.handleCommand("/assign 2", makeCtx({ chatJid: PN }));
+    expect(r.reply).toContain(`Agente Eduarda atribuído ao chat ${PN}`);
+    expect(r.reply).toContain(`+1 alias: ${LID}`);
+    expect(store.getAssignedAgent(PN)).toBe("eduarda");
+    expect(store.getAssignedAgent(LID)).toBe("eduarda"); // alias recebe o MESMO agente
+    expect(dropped).toEqual([PN, LID]); // sessão derrubada de cada JID gravado
+  });
+
+  it("assign por NOME resolve o contato e grava nos aliases", async () => {
+    const persona = "5521999998888";
+    store.addChat(PN, "Bruno", persona);
+    store.addChatAlias(LID, "Bruno", "chat", persona);
+    const r = await commands.handleCommand("/assign eduarda Bruno", makeCtx());
+    expect(store.getAssignedAgent(PN)).toBe("eduarda");
+    expect(store.getAssignedAgent(LID)).toBe("eduarda");
+    expect(r.reply).toContain(`+1 alias: ${LID}`);
+  });
+
+  it("contato SEM alias grava só o JID alvo (comportamento atual mantido)", async () => {
+    store.addChat(PN, "Sem Alias");
+    const r = await commands.handleCommand("/assign eduarda Sem Alias", makeCtx());
+    expect(r.reply).toBe(`Agente Eduarda atribuído ao chat ${PN}.`);
+    expect(store.getAssignedAgent(PN)).toBe("eduarda");
+    expect(dropped).toEqual([PN]);
+    expect(store.getAssignedAgent(LID)).toBeUndefined();
+  });
+
+  it("GRUPO (@g.us) nunca ganha alias de contato", async () => {
+    const gid = "120363021212@g.us";
+    store.addGroup(gid, "IA");
+    expect(store.getAliasChatJids(gid)).toEqual([]);
+    const r = await commands.handleCommand(`/assign eduarda ${gid}`, makeCtx());
+    expect(r.reply).toBe("Agente Eduarda atribuído ao chat 120363021212@g.us.");
+    expect(store.getAssignedAgent(gid)).toBe("eduarda");
+  });
+
+  it("assign no LID grava também no PN (fold bidirecional)", async () => {
+    const persona = "5521999998888";
+    store.addChat(PN, "Bruno", persona);
+    store.addChatAlias(LID, "Bruno", "chat", persona);
+    const r = await commands.handleCommand("/assign 3", makeCtx({ chatJid: LID }));
+    expect(store.getAssignedAgent(LID)).toBe("agrinho");
+    expect(store.getAssignedAgent(PN)).toBe("agrinho");
+    expect(r.reply).toContain(`+1 alias: ${PN}`);
+  });
+});
+
 // Regressão: /assign <n> deve aceitar EXATAMENTE o agente exibido na
 // posição n de /agents — inclusive quando availableAgents chega na ordem
 // crua do readdirSync (eduarda antes de padme). Antes do fix, o número era

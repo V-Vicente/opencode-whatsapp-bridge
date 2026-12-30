@@ -217,6 +217,33 @@ export class BridgeStore {
   }
 
   /**
+   * Todas as formas de JID registradas do MESMO contato (PN ↔ LID). Usado
+   * pelo /assign para o fold NA ESCRITA (decisão do Vicente, 2026-12: grava
+   * a atribuição para todos os alias — a LEITURA getAssignedAgent continua
+   * SEM fold, por contrato). Grupo (@g.us) não tem alias PN/LID → [].
+   * Match: persona_key compartilhada (addChat/addChatAlias); fallback p/
+   * registros legados sem persona_key: mesmo usuário (número, sem device)
+   * entre chats não-grupo.
+   */
+  getAliasChatJids(chatJid: string): string[] {
+    if (chatJid.endsWith("@g.us")) return [];
+    const stripDevice = (jid: string): string => jid.replace(/:\d+(?=@)/, "");
+    const user = stripDevice(chatJid).split("@")[0] ?? "";
+    if (!user) return [];
+    const rows = this.db
+      .prepare("SELECT chat_jid, persona_key FROM chats WHERE kind = 'chat'")
+      .all() as Array<{ chat_jid: string; persona_key: string | null }>;
+    const personaKey = rows.find((r) => r.chat_jid === chatJid)?.persona_key ?? undefined;
+    return rows
+      .filter((r) => {
+        if (personaKey !== undefined) return r.persona_key === personaKey;
+        if (r.chat_jid === chatJid) return true;
+        return (stripDevice(r.chat_jid).split("@")[0] ?? "") === user;
+      })
+      .map((r) => r.chat_jid);
+  }
+
+  /**
    * access default 'full' (decisão da integração): /add-chat e /add-group são
    * os comandos LEGADOS do ciclo 2 — comportamento atual = dono conversa
    * livre + PERMISSION_MODE (fluxo 'full'). Nível 'chat' (deny fixo nas
