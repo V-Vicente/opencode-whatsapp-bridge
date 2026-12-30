@@ -520,11 +520,7 @@ export class AdminCommands {
     if (!this.agentsReady()) {
       return "Multi-agente indisponível nesta build — atualize o bridge.";
     }
-    // Contrato: o DEFAULT vem primeiro ("1. padme (default)") — o resto em
-    // ordem alfabética. (readdirSync sozinho ordenaria eduarda antes de padme.)
-    const ordered = [...this.deps.availableAgents!];
-    const di = ordered.indexOf(DEFAULT_AGENT);
-    if (di > 0) ordered.unshift(ordered.splice(di, 1)[0]!);
+    const ordered = this.orderedAgentsList();
     const lines = ordered.map(
       (id, i) => `${i + 1}. ${id}${id === DEFAULT_AGENT ? " (default)" : ""}`,
     );
@@ -534,6 +530,20 @@ export class AdminCommands {
       ...lines,
       `Agente atual deste chat: ${current} (${agentDisplay(current)})`,
     ].join("\n");
+  }
+
+  /**
+   * Fonte ÚNICA da numeração de agentes: default primeiro ("1. padme
+   * (default)"), resto em ordem alfabética (readdirSync sozinho ordenaria
+   * eduarda antes de padme). CONTRATO id ↔ agente: /agents e /assign
+   * DERIVAM AMBOS deste método — o número exibido em /agents é exatamente
+   * o aceito por /assign <n> (resolvido como ordered[n-1]).
+   */
+  private orderedAgentsList(): string[] {
+    const ordered = [...this.deps.availableAgents!];
+    const di = ordered.indexOf(DEFAULT_AGENT);
+    if (di > 0) ordered.unshift(ordered.splice(di, 1)[0]!);
+    return ordered;
   }
 
   /**
@@ -552,7 +562,7 @@ export class AdminCommands {
     let agent: string | null = null;
     if (/^\d+$/.test(token)) {
       const idx = Number.parseInt(token, 10) - 1;
-      agent = available[idx] ?? null;
+      agent = this.orderedAgentsList()[idx] ?? null;
     } else if (available.includes(token.toLowerCase())) {
       agent = token.toLowerCase();
     }

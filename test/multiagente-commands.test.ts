@@ -101,3 +101,82 @@ describe("/agents e /assign (multi-agente)", () => {
     expect(r.reply).toContain("/assign");
   });
 });
+
+// Regressão: /assign <n> deve aceitar EXATAMENTE o agente exibido na
+// posição n de /agents — inclusive quando availableAgents chega na ordem
+// crua do readdirSync (eduarda antes de padme). Antes do fix, o número era
+// indexado no array cru enquanto a listagem ordenava com o default primeiro.
+describe("/agents ↔ /assign consistência de ids (ordem crua do readdir)", () => {
+  let dir: string;
+  let store: BridgeStore;
+  let commands: AdminCommands;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "multiagente-ids-"));
+    store = new BridgeStore(join(dir, "bridge.sqlite3"));
+    commands = new AdminCommands({
+      store,
+      waha: fakeWaha,
+      config: fakeConfig,
+      // Ordem crua: readdirSync devolve eduarda antes de padme.
+      availableAgents: ["eduarda", "padme", "agrinho"],
+      currentAgent: (chatJid) => store.getAgentFor(chatJid),
+      setAgentFor: (chatJid, agent) => store.setAgentFor(chatJid, agent),
+      isSelfChat: (chatJid) => chatJid.startsWith("559999999999"),
+      dropChatSession: async () => "sessão descartada",
+    });
+  });
+  afterEach(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("(a) /assign 1 atribui o agente da posição 1 de /agents (padme)", async () => {
+    const listing = await commands.handleCommand("/agents", makeCtx());
+    expect(listing.reply).toContain("1. padme (default)");
+    const r = await commands.handleCommand("/assign 1", makeCtx());
+    expect(r.reply).toContain("Padmé atribuído");
+    expect(store.getAgentFor("5511999999999@s.whatsapp.net")).toBe("padme");
+  });
+
+  it("(b) primeira e última posições consistentes com 2 agentes", async () => {
+    const dir2 = mkdtempSync(join(tmpdir(), "multiagente-ids2-"));
+    try {
+      const store2 = new BridgeStore(join(dir2, "bridge.sqlite3"));
+      const cmds2 = new AdminCommands({
+        store: store2,
+        waha: fakeWaha,
+        config: fakeConfig,
+        availableAgents: ["padme", "eduarda"],
+        currentAgent: (chatJid) => store2.getAgentFor(chatJid),
+        setAgentFor: (chatJid, agent) => store2.setAgentFor(chatJid, agent),
+        isSelfChat: (chatJid) => chatJid.startsWith("559999999999"),
+        dropChatSession: async () => "sessão descartada",
+      });
+      const listing = await cmds2.handleCommand("/agents", makeCtx());
+      expect(listing.reply).toContain("2. eduarda");
+      const r = await cmds2.handleCommand("/assign 2", makeCtx());
+      expect(r.reply).toContain("Eduarda atribuído");
+      expect(store2.getAgentFor("5511999999999@s.whatsapp.net")).toBe("eduarda");
+      store2.close();
+    } finally {
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  });
+
+  it("(c) posição inexistente → 'Agente inválido'", async () => {
+    const r = await commands.handleCommand("/assign 9", makeCtx());
+    expect(r.reply).toContain("Agente inválido");
+  });
+
+  it("(d) toda posição n de /assign corresponde à linha n de /agents", async () => {
+    const listing = await commands.handleCommand("/agents", makeCtx());
+    const expected = ["padme", "eduarda", "agrinho"];
+    for (let n = 1; n <= expected.length; n++) {
+      expect(listing.reply).toContain(`${n}. ${expected[n - 1]}`);
+      const r = await commands.handleCommand(`/assign ${n}`, makeCtx());
+      expect(r.reply).not.toContain("Agente inválido");
+      expect(store.getAgentFor("5511999999999@s.whatsapp.net")).toBe(expected[n - 1]);
+    }
+  });
+});
