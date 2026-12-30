@@ -929,3 +929,47 @@ describe("normalizeQuoted / quoted em normalizeMessage (feat/quoted-context-repl
     expect(normalizeQuoted({ _data: { contextInfo: { quotedMessage: {} } } })).toBeUndefined();
   });
 });
+
+describe("findPhoneByLid (varredura invertida de /groups, feat/lid-autochat S2)", () => {
+  const groupsPayload = {
+    "1203630@g.us": {
+      id: "1203630@g.us",
+      participants: [
+        { id: "195357208219716@lid", phoneNumber: "5547933840511@s.whatsapp.net" },
+        { id: "111111111111111@lid", phoneNumber: "5547999999999@c.us" },
+      ],
+    },
+    "1203631@g.us": {
+      id: "1203631@g.us",
+      participants: [{ id: "222222222222222:33@lid", pn: "5547933840511@s.whatsapp.net" }],
+    },
+  };
+
+  it("acha o PN (E.164 só dígitos) do participante cujo LID bate, tolerando device suffix", async () => {
+    const { impl } = fetchMock([
+      (url) => (url.includes("/api/bridge/groups") ? jsonResponse(groupsPayload) : undefined),
+    ]);
+    const client = new WahaClient(makeConfig(), { fetchImpl: impl });
+    expect(await client.findPhoneByLid("195357208219716@lid")).toBe("5547933840511");
+    // device suffix no LID e PN no campo `pn` alternativo
+    expect(await client.findPhoneByLid("222222222222222@lid")).toBe("5547933840511");
+  });
+
+  it("LID desconhecido → undefined; LID malformado → undefined sem chamar a WAHA", async () => {
+    const { impl, calls } = fetchMock([
+      (url) => (url.includes("/api/bridge/groups") ? jsonResponse(groupsPayload) : undefined),
+    ]);
+    const client = new WahaClient(makeConfig(), { fetchImpl: impl });
+    expect(await client.findPhoneByLid("999999999999999@lid")).toBeUndefined();
+    expect(await client.findPhoneByLid("sem-arroba")).toBeUndefined();
+    expect(calls).toHaveLength(1); // só a 1ª chamada chegou a bater na WAHA
+  });
+
+  it("WAHA responde erro → propaga WahaError", async () => {
+    const { impl } = fetchMock([
+      (url) => (url.includes("/groups") ? jsonResponse({ message: "boom" }, 500) : undefined),
+    ]);
+    const client = new WahaClient(makeConfig(), { fetchImpl: impl });
+    await expect(client.findPhoneByLid("195357208219716@lid")).rejects.toBeInstanceOf(WahaError);
+  });
+});

@@ -174,7 +174,7 @@ describe("auto-chat do bot casa @lid e @c.us (fix E2E G2)", () => {
     expect(oc.prompts[0]?.text).toBe("oi, tudo bem?");
     expect(store.listAuthorizedChats()).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ chatJid: lid, kind: "chat", name: "Eduarda", access: "full" }),
+        expect.objectContaining({ chatJid: lid, kind: "chat", name: "Eduarda", access: "chat" }),
       ]),
     );
     expect(store.getChatPersonaKey(lid)).toBe("5547933840511");

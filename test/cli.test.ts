@@ -62,12 +62,12 @@ describe("CLI modos/chats (espelho do store)", () => {
       expect(formatChats(store)).toContain("Nenhuma conversa autorizada");
     });
     it("lista chats com nível + admins", () => {
-      store.addChat("5555@s.whatsapp.net", "Alguém"); // legado → full
-      store.setChatAccess("6666@s.whatsapp.net", "chat"); // novo → chat
+      store.addChat("5555@s.whatsapp.net", "Alguém"); // S6 → chat (conversar)
+      store.setChatAccess("6666@s.whatsapp.net", "full"); // promoção → full
       store.addAdmin("777@lid");
       const out = formatChats(store);
-      expect(out).toContain("5555@s.whatsapp.net (Alguém) — conversar + executar");
-      expect(out).toContain("6666@s.whatsapp.net — conversar");
+      expect(out).toContain("5555@s.whatsapp.net (Alguém) — conversar\n");
+      expect(out).toContain("6666@s.whatsapp.net — conversar + executar");
       expect(out).toContain("Admins:");
       expect(out).toContain("777");
     });

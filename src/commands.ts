@@ -190,8 +190,12 @@ const HELP = [
   "/revoke [padrão]",
   "/reload — recarrega a sessão do chat (contexto novo)",
   "/chat status — modo do bot + conversas autorizadas",
-  "/chat allow <número|nome> [conversar|completo]",
+  "/chat allow <número|nome> [conversar|completo] — promo/rebaixa access",
+  "(novos chats nascem com access 'chat' — sem execução; promoção manual via /chat allow)",
   "/chat deny <número|nome>",
+  "/blacklist — lista a blacklist de contatos bloqueados",
+  "/blacklist-add <número|jid> [nome]",
+  "/blacklist-remove <número|jid|nome>",
   "/mode [autonomo|restrito] — modo global do bot",
   "/admin allow|deny <número> — admins (só dono no auto-chat)",
   "/help",
@@ -265,6 +269,14 @@ export class AdminCommands {
         return { handled: true, reply: await this.addGroup(args.join(" ")) };
       case "remove-group":
         return { handled: true, reply: this.removeGroup(args.join(" ")) };
+      case "blacklist":
+        return { handled: true, reply: this.replyBlacklist() };
+      case "blacklist-add": {
+        const parsed = parseAddChatArgs(args);
+        return { handled: true, reply: this.addBlacklist(parsed.identifier, parsed.name) };
+      }
+      case "blacklist-remove":
+        return { handled: true, reply: this.removeBlacklist(args.join(" ")) };
       case "status":
         return { handled: true, reply: await this.replyStatus() };
       case "permissions":
@@ -370,6 +382,85 @@ export class AdminCommands {
       return `Admin removido: ${jid}`;
     }
     return "Uso: /admin allow <número> | /admin deny <número> | /admin list";
+  }
+
+  // ---- blacklist de LIDs (feat/lid-autochat S4) ----
+
+  private replyBlacklist(): string {
+    const entries = this.deps.store.listBlacklist();
+    if (!entries.length) return "Blacklist vazia.";
+    return `Blacklist:\n${entries
+      .map((b) => `- ${b.chatJid}${b.name ? ` (${b.name})` : ""}`)
+      .join("\n")}`;
+  }
+
+  /**
+   * /blacklist-add <número|jid> [nome]: número E.164 vira PN
+   * @s.whatsapp.net; JID explícito (@lid, etc.) é gravado como veio (mesmo
+   * padrão do /add-chat). Idempotente (re-add não duplica nem apaga o nome).
+   */
+  private addBlacklist(raw: string, name?: string): string {
+    const value = raw.trim();
+    if (!value) return "Uso: /blacklist-add <número|jid> [nome]";
+    let jid: string | null = null;
+    if (value.includes("@")) {
+      const compact = value.replace(/\s+/g, "");
+      const [userRaw, ...rest] = compact.split("@");
+      const domain = (rest.join("@") || "").toLowerCase();
+      if ((domain === "s.whatsapp.net" || domain === "c.us") && /^\d+$/.test(userRaw ?? "")) {
+        const phone = normalizePhoneNumber(userRaw ?? "");
+        if (phone === null) return INVALID_PHONE_REPLY;
+        jid = `${phone}@s.whatsapp.net`;
+      } else {
+        jid = stripDeviceSuffix(compact);
+      }
+    } else {
+      const phone = normalizePhoneNumber(value);
+      if (phone === null) return INVALID_PHONE_REPLY;
+      jid = `${phone}@s.whatsapp.net`;
+    }
+    if (jid === null) return "Uso: /blacklist-add <número|jid> [nome]";
+    if (this.deps.store.isBlacklisted(jid)) return "Esse contato já está na blacklist.";
+    this.deps.store.blacklistLid(jid, name);
+    return `Adicionado à blacklist: ${jid}${name ? ` (${name})` : ""}`;
+  }
+
+  /**
+   * /blacklist-remove <número|jid|nome>: PN/LID casam por user-part (sem
+   * device); nome casa case-insensitive — match ÚNICO remove, múltiplos
+   * listam os candidatos (desambiguação), nenhum → "não encontrado".
+   */
+  private removeBlacklist(rawQuery: string): string {
+    const query = rawQuery.trim();
+    if (!query) return "Uso: /blacklist-remove <número|jid|nome>";
+    const entries = this.deps.store.listBlacklist();
+    const userOf = (jid: string): string => stripDeviceSuffix(jid).split("@")[0] ?? "";
+
+    let targets: Array<{ chatJid: string; name?: string }> = [];
+    if (query.includes("@")) {
+      const compact = query.replace(/\s+/g, "");
+      const targetUser = userOf(compact);
+      targets = entries.filter((b) => b.chatJid === compact || userOf(b.chatJid) === targetUser);
+    } else {
+      const phone = normalizePhoneNumber(query);
+      if (phone !== null) {
+        targets = entries.filter((b) => userOf(b.chatJid) === phone);
+      }
+      if (targets.length === 0) {
+        const lower = query.toLowerCase();
+        targets = entries.filter((b) => (b.name ?? "").toLowerCase() === lower);
+      }
+    }
+
+    if (targets.length === 0) return "Não encontrado na blacklist.";
+    if (targets.length > 1) {
+      return (
+        "Vários contatos na blacklist com esse nome — especifique o JID:\n" +
+        targets.map((b) => `- ${b.chatJid}${b.name ? ` (${b.name})` : ""}`).join("\n")
+      );
+    }
+    this.deps.store.removeBlacklist(targets[0]!.chatJid);
+    return `Removido da blacklist: ${targets[0]!.chatJid}`;
   }
 
   // ---- reload ----

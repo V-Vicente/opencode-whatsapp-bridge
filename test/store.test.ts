@@ -327,12 +327,12 @@ describe("BridgeStore modos/acesso/auditoria (auto-chat-modes)", () => {
     reopened.close();
   });
 
-  it("getChatAccess: undefined para chat não registrado; /add-chat legado registra com 'full'", () => {
+  it("getChatAccess: undefined para chat não registrado; /add-chat registra com 'chat' (S6)", () => {
     expect(store.getChatAccess("5555@s.whatsapp.net")).toBeUndefined();
     store.addChat("5555@s.whatsapp.net", "Alguém");
-    // Comando LEGADO (/add-chat, ciclo 2) preserva o comportamento atual:
-    // dono conversa livre + PERMISSION_MODE = fluxo 'full'.
-    expect(store.getChatAccess("5555@s.whatsapp.net")).toBe("full");
+    // S6 (feat/lid-autochat): /add-chat nasce com access 'chat' (sem execução);
+    // promoção para 'full' é EXPLÍCITA via /chat allow.
+    expect(store.getChatAccess("5555@s.whatsapp.net")).toBe("chat");
     // setChatAccess (novo path, /chat allow) cria com o nível escolhido.
     store.setChatAccess("6666@s.whatsapp.net", "chat");
     expect(store.getChatAccess("6666@s.whatsapp.net")).toBe("chat");
@@ -376,13 +376,13 @@ describe("BridgeStore modos/acesso/auditoria (auto-chat-modes)", () => {
   });
 
   it("listAuthorizedChats lista chats registrados com kind, name e access", () => {
-    store.addChat("5555@s.whatsapp.net", "Alguém"); // legado (/add-chat) → full
-    store.addGroup("grupo@g.us", "Turma");
-    store.setChatAccess("6666@s.whatsapp.net", "chat"); // novo (/chat allow) → chat
+    store.addChat("5555@s.whatsapp.net", "Alguém"); // S6: novo registro nasce 'chat'
+    store.addGroup("grupo@g.us", "Turma"); // grupo-alvo legado → SEMPRE 'full'
+    store.setChatAccess("6666@s.whatsapp.net", "full"); // promoção manual (/chat allow)
     expect(store.listAuthorizedChats()).toEqual([
-      { chatJid: "5555@s.whatsapp.net", kind: "chat", name: "Alguém", access: "full" },
+      { chatJid: "5555@s.whatsapp.net", kind: "chat", name: "Alguém", access: "chat" },
       { chatJid: "grupo@g.us", kind: "group", name: "Turma", access: "full" },
-      { chatJid: "6666@s.whatsapp.net", kind: "chat", access: "chat" },
+      { chatJid: "6666@s.whatsapp.net", kind: "chat", access: "full" },
     ]);
   });
 
@@ -428,5 +428,35 @@ describe("BridgeStore modos/acesso/auditoria (auto-chat-modes)", () => {
     expect(reopened.listAdmins()).toEqual(["777"]);
     expect(reopened.listConfigAudit()).toHaveLength(1);
     reopened.close();
+  });
+});
+
+describe("blacklist LID (feat/lid-autochat, S1)", () => {
+  it("blacklistLid + isBlacklisted + listBlacklist/removeBlacklist, persiste entre instâncias", () => {
+    const dbPath = path.join(tmpdir(), "wa-bridge-blacklist-test.sqlite3");
+    rmSync(dbPath, { force: true });
+    const store = new BridgeStore(dbPath);
+    expect(store.isBlacklisted("195357208219716@lid")).toBe(false);
+    store.blacklistLid("195357208219716@lid", "Eduarda");
+    store.blacklistLid("999999999999@lid");
+    expect(store.isBlacklisted("195357208219716@lid")).toBe(true);
+    expect(store.isBlacklisted("999999999999@lid")).toBe(true);
+    // idempotente: re-add não duplica nem apaga o nome existente
+    store.blacklistLid("195357208219716@lid");
+    expect(store.listBlacklist()).toEqual([
+      { chatJid: "195357208219716@lid", name: "Eduarda" },
+      { chatJid: "999999999999@lid" },
+    ]);
+    store.close();
+    // persistência: nova instância no mesmo arquivo
+    const store2 = new BridgeStore(dbPath);
+    expect(store2.isBlacklisted("195357208219716@lid")).toBe(true);
+    expect(store2.listBlacklist()).toHaveLength(2);
+    // remove
+    expect(store2.removeBlacklist("195357208219716@lid")).toBe(true);
+    expect(store2.removeBlacklist("195357208219716@lid")).toBe(false);
+    expect(store2.isBlacklisted("195357208219716@lid")).toBe(false);
+    expect(store2.isBlacklisted("999999999999@lid")).toBe(true);
+    store2.close();
   });
 });

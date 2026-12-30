@@ -95,6 +95,11 @@ export class BridgeStore {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS lid_blacklist (
+        chat_jid TEXT PRIMARY KEY,
+        name TEXT,
+        created_at TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS config_audit (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ts INTEGER NOT NULL,
@@ -154,14 +159,17 @@ export class BridgeStore {
    * Idempotente: re-add atualiza name/kind (upsert). `personaKey` (opcional)
    * agrupa todas as formas do mesmo contato (PN @c.us/@s.whatsapp.net + LID)
    * para /remove-chat remover a persona inteira; em conflito, preserva a
-   * chave existente quando o novo add não traz uma.
+   * chave existente quando o novo add não traz uma. access default 'chat'
+   * (feat/lid-autochat S6: novos registros nascem SEM execução; promoção
+   * explícita via /chat allow <alvo> completo; existente é PRESERVADO).
    */
-  addChat(chatJid: string, name?: string, personaKey?: string): void {
-    this.upsertChat(chatJid, "chat", name, personaKey);
+  addChat(chatJid: string, name?: string, personaKey?: string, access: ChatAccess = "chat"): void {
+    this.upsertChat(chatJid, "chat", name, personaKey, access);
   }
 
   addGroup(chatJid: string, name: string): void {
-    this.upsertChat(chatJid, "group", name, undefined);
+    // Grupo-alvo legado: SEMPRE 'full' (contrato ciclo 2; não passa por /add-chat).
+    this.upsertChat(chatJid, "group", name, undefined, "full");
   }
 
   /**
@@ -200,16 +208,17 @@ export class BridgeStore {
     kind: ChatKind,
     name: string | undefined,
     personaKey: string | undefined,
+    access: ChatAccess,
   ): void {
     this.db
       .prepare(
-        `INSERT INTO chats (chat_jid, kind, name, access, persona_key) VALUES (?, ?, ?, 'full', ?)
+        `INSERT INTO chats (chat_jid, kind, name, access, persona_key) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(chat_jid) DO UPDATE SET
            kind = excluded.kind,
            name = excluded.name,
            persona_key = COALESCE(excluded.persona_key, chats.persona_key)`,
       )
-      .run(chatJid, kind, name ?? null, personaKey ?? null);
+      .run(chatJid, kind, name ?? null, access, personaKey ?? null);
   }
 
   /** true se removeu alguém (0 = chat não estava registrado). */
@@ -372,6 +381,42 @@ export class BridgeStore {
       action: r.action,
       detail: r.detail,
     }));
+  }
+
+  // ---- Blacklist de LIDs (feat/lid-autochat): anti-spam barato. Quando a
+  // resolução LID→PN acontece e o PN NÃO é autorizado, o LID é gravado aqui
+  // para descarte sem nova verificação (persistente entre restarts).
+
+  /** Idempotente: re-add NÃO sobrescreve o nome já gravado. */
+  blacklistLid(chatJid: string, name?: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO lid_blacklist (chat_jid, name, created_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(chat_jid) DO NOTHING`,
+      )
+      .run(chatJid, name ?? null, new Date().toISOString());
+  }
+
+  isBlacklisted(chatJid: string): boolean {
+    return (
+      this.db.prepare("SELECT 1 FROM lid_blacklist WHERE chat_jid = ?").get(chatJid) !== undefined
+    );
+  }
+
+  listBlacklist(): Array<{ chatJid: string; name?: string }> {
+    const rows = this.db
+      .prepare("SELECT chat_jid, name FROM lid_blacklist ORDER BY rowid")
+      .all() as Array<{ chat_jid: string; name: string | null }>;
+    return rows.map((r) => ({
+      chatJid: r.chat_jid,
+      ...(r.name !== null ? { name: r.name } : {}),
+    }));
+  }
+
+  /** true se removeu (0 = não estava na blacklist). */
+  removeBlacklist(chatJid: string): boolean {
+    return this.db.prepare("DELETE FROM lid_blacklist WHERE chat_jid = ?").run(chatJid).changes > 0;
   }
 
   close(): void {

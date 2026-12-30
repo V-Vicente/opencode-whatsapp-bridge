@@ -154,7 +154,8 @@ describe("AdminCommands", () => {
       "5547933840511@c.us",
       "195357208219716@lid",
     ]) {
-      expect(store.getChatAccess(jid)).toBe("full");
+      // S6: novos registros nascem com access 'chat' (sem execução).
+      expect(store.getChatAccess(jid)).toBe("chat");
     }
   });
 

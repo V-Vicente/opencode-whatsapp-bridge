@@ -93,6 +93,18 @@ export interface ChannelAdapter {
    * BOT_JID do env (self-chat @lid não casa — documentado em teste).
    */
   getSessionMe?(): Promise<{ id?: string; lid?: string }>;
+  /**
+   * Opcional (feat/lid-autochat): resolve LID → PN (E.164 só dígitos) para o
+   * auto-atendimento de chat @lid não autorizado. Ausente/falhando = caminho 3
+   * (descarte com log e sugestão de /add-chat manual; NUNCA blacklist).
+   */
+  findPhoneByLid?(lid: string): Promise<string | undefined>;
+  /**
+   * Opcional (feat/lid-autochat S5): nome do contato na WAHA (chats list) para
+   * gravar junto na blacklist. Ausente/falhando = grava sem nome (nunca falha
+   * o fluxo por causa do nome).
+   */
+  findContactName?(jid: string): Promise<string | undefined>;
 }
 
 /** Módulo de permissões (implementado por permissions.ts, B4). */
@@ -224,6 +236,11 @@ const OPENCODE_ERROR_TEXT = "Error: failed to reach OpenCode.";
 // TTL 5 min com purge simples (sem dependência nova).
 const DEDUPE_TTL_MS = 5 * 60_000;
 
+// Cache do auto-atendimento LID (feat/lid-autochat, decisão do gestor):
+// resolução bem-sucedida vale 24h; falha vale 10 min (não martelar a WAHA).
+const LID_RESOLVE_OK_TTL_MS = 24 * 60 * 60_000;
+const LID_RESOLVE_FAIL_TTL_MS = 10 * 60_000;
+
 export function dedupeKey(msg: InboundMessage): string {
   return `${msg.chatJid}\u0000${msg.id}\u0000${msg.text}`;
 }
@@ -241,6 +258,15 @@ export class MessageDedupe {
     if (this.seen.has(key)) return true;
     this.seen.set(key, now);
     return false;
+  }
+
+  /**
+   * Esquece a mensagem (feat/lid-autochat): o re-processamento após criar o
+   * chat do LID precisa ver a mensagem como "nova" — sem isso o dedupe
+   * descartaria a própria mensagem que acabou de autorizar.
+   */
+  forget(msg: InboundMessage): void {
+    this.seen.delete(dedupeKey(msg));
   }
 }
 
@@ -692,13 +718,140 @@ export function startBridge(deps: {
     );
     if (!existing) return;
     const personaKey = store.getChatPersonaKey(existing.chatJid) ?? altUser;
-    const inserted = store.addChatAlias(msg.chatJid, existing.name, existing.access, personaKey);
+    // S6 (feat/lid-autochat): novo registro nasce SEMPRE 'chat' (sem execução),
+    // mesmo que o PN já registrado seja 'full' — promoção é /chat allow.
+    const inserted = store.addChatAlias(msg.chatJid, existing.name, "chat", personaKey);
     if (inserted) {
       logger?.info(
-        { chatJid: msg.chatJid, chatJidAlt: alt, name: existing.name, access: existing.access },
+        { chatJid: msg.chatJid, chatJidAlt: alt, name: existing.name, access: "chat" },
         "LID aprendido a partir do PN registrado (alias do mesmo contato)",
       );
     }
+  }
+
+  // ---- Auto-atendimento LID (feat/lid-autochat) ----
+  // Cache em memória: LID resolvido com sucesso (TTL 24h) e falha de
+  // resolução (TTL 10 min — não martelar a WAHA). Constantes no topo do
+  // arquivo (LID_RESOLVE_*_TTL_MS).
+  const lidResolvedPn = new Map<string, { pn: string; expires: number }>();
+  const lidResolveFailedAt = new Map<string, number>();
+
+  /** Parte local de um JID sem device, só dígitos ("222:33@lid" → "222"). */
+  function lidUserDigits(jid: string): string {
+    return jid.split("@")[0]?.split(":")[0]?.replace(/\D/g, "") ?? "";
+  }
+
+  /**
+   * Resolução GRÁTIS (S2/learnLidAlt): remoteJidAlt do payload apontando para
+   * o MESMO remetente do chat (user parts iguais, alt fora de @lid) é o PN.
+   */
+  function pnFromPayload(msg: InboundMessage): string | undefined {
+    const alt = msg.chatJidAlt;
+    if (!alt || alt.toLowerCase().endsWith("@lid")) return undefined;
+    const chatUser = msg.chatJid.split("@")[0]?.split(":")[0] ?? "";
+    const senderUser = msg.senderJid
+      ? msg.senderJid.split("@")[0]?.split(":")[0] ?? ""
+      : chatUser;
+    if (chatUser === "" || senderUser !== chatUser) return undefined;
+    const digits = lidUserDigits(alt);
+    return digits !== "" ? digits : undefined;
+  }
+
+  /**
+   * Chegada de mensagem não-autorizada com chatJid *@lid (feat/lid-autochat,
+   * comportamento aprovado). Três caminhos EXCLUSIVOS:
+   *   1. PN resolvido e autorizado → chat do LID criado automaticamente e
+   *      mensagem RE-PROCESSADA (nas próximas, autorizado direto);
+   *   2. PN resolvido e NÃO autorizado → blacklist PERSISTENTE (anti-spam;
+   *      futuras mensagens descartadas de forma barata);
+   *   3. Resolução FALHOU (undefined/erro) → descarte com log sugerindo
+   *      /add-chat manual — NUNCA blacklist sem resolução.
+   */
+  async function handleUnauthorizedLid(msg: InboundMessage): Promise<void> {
+    const lid = msg.chatJid;
+    if (!multiChat || !lid.toLowerCase().endsWith("@lid")) return;
+
+    // Caminho 2 (barato): já na blacklist → descarte imediato, sem verificação.
+    if (store.isBlacklisted(lid)) {
+      logger?.info(
+        { chatJid: lid },
+        "LID em blacklist — descartado (anti-spam, sem nova verificação)",
+      );
+      return;
+    }
+
+    const now = Date.now();
+    let pn: string | undefined;
+    const cached = lidResolvedPn.get(lid);
+    const failedAt = lidResolveFailedAt.get(lid);
+    if (cached !== undefined && cached.expires > now) {
+      pn = cached.pn;
+    } else if (failedAt !== undefined && now - failedAt < LID_RESOLVE_FAIL_TTL_MS) {
+      // Cache de falha fresco: não martela a WAHA.
+      logger?.info(
+        { chatJid: lid },
+        "mensagem descartada: resolução LID→PN falhou há pouco (cache de falha, retry após TTL)",
+      );
+      return;
+    } else {
+      try {
+        pn = pnFromPayload(msg) ?? (await adapter.findPhoneByLid?.(lid));
+      } catch (err) {
+        logger?.warn({ err, chatJid: lid }, "erro ao resolver LID→PN na WAHA (tratado como falha)");
+        pn = undefined;
+      }
+    }
+
+    if (!pn) {
+      // Caminho 3: falha NUNCA blacklistea — só descarta e sugere o manual.
+      lidResolveFailedAt.set(lid, now);
+      logger?.warn(
+        { chatJid: lid, senderJid: msg.senderJid },
+        "resolução LID→PN falhou — mensagem descartada; se for um contato legítimo, registre manualmente com /add-chat <lid>",
+      );
+      return;
+    }
+    lidResolvedPn.set(lid, { pn, expires: now + LID_RESOLVE_OK_TTL_MS });
+    lidResolveFailedAt.delete(lid);
+
+    const stripDevice = (jid: string): string => jid.replace(/:\d+(?=@)/, "");
+    const existing = store
+      .listAuthorizedChats()
+      .find(
+        (c) =>
+          c.kind === "chat" &&
+          !c.chatJid.endsWith("@lid") &&
+          !c.chatJid.endsWith("@g.us") &&
+          (stripDevice(c.chatJid).split("@")[0] ?? "") === pn,
+      );
+    if (existing === undefined) {
+      // Caminho 2: resolução VEIO e o PN não é autorizado → blacklist persistente.
+      let name: string | undefined;
+      try {
+        name = await adapter.findContactName?.(lid);
+      } catch {
+        name = undefined; // nunca falha o fluxo por causa do nome
+      }
+      store.blacklistLid(lid, name);
+      logger?.info(
+        { chatJid: lid, pn, name },
+        "LID em blacklist — descartado (PN não autorizado)",
+      );
+      return;
+    }
+
+    // Caminho 1: cria o chat do LID e RE-PROCESSA a mensagem (o dedupe precisa
+    // esquecê-la, senão o re-processamento é descartado como duplicada).
+    const personaKey = store.getChatPersonaKey(existing.chatJid) ?? pn;
+    // S6: chat do LID nasce SEMPRE com access 'chat' (sem execução), mesmo que
+    // o chat do PN seja 'full' — promoção é decisão EXPLÍCITA (/chat allow).
+    store.addChatAlias(lid, existing.name, "chat", personaKey);
+    logger?.info(
+      { chatJid: lid, pn, name: existing.name, access: "chat" },
+      "LID resolvido e chat criado (auto-atendimento)",
+    );
+    dedupe.forget(msg);
+    handleMessage(msg);
   }
 
   function handleMessage(msg: InboundMessage, retryAfterResolve = false): void {
@@ -815,6 +968,11 @@ export function startBridge(deps: {
             return;
           }
         }
+        // Auto-atendimento LID (feat/lid-autochat): contato @lid ainda não
+        // registrado → resolve LID→PN e decide (chat novo / blacklist /
+        // descarte com log). Assíncrono de fio: a mensagem original segue
+        // descartada NESTA passada; no caminho 1 o handler re-processa.
+        void handleUnauthorizedLid(msg);
       }
       logger?.info(
         { chatJid: msg.chatJid, senderJid: msg.senderJid, reason: decision.reason },

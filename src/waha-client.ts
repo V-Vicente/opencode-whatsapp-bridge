@@ -517,6 +517,88 @@ export class WahaClient {
     return [...lids];
   }
 
+  /**
+   * Resolve LID → PN (E.164 só dígitos) varrendo os participantes dos grupos
+   * da sessão — varredura INVERTIDA do findLidsByPhone (feat/lid-autochat).
+   * Mesmo motivo do /lids/pn: endpoint de contatos exige NOWEB store (400 em
+   * produção); /groups funciona e traz `{ id: "<lid>@lid", phoneNumber }`.
+   * LID malformado → undefined SEM chamar a WAHA; não encontrado → undefined.
+   */
+  async findPhoneByLid(lid: string): Promise<string | undefined> {
+    const target = lid.split("@")[0]?.split(":")[0]?.replace(/\D/g, "") ?? "";
+    if (target === "" || !lid.trim().toLowerCase().endsWith("@lid")) return undefined;
+    let groups: unknown;
+    try {
+      groups = await this.requestJson(
+        `/api/${encodeURIComponent(this.config.wahaSession)}/groups`,
+      );
+    } catch (err) {
+      if (err instanceof WahaError) throw err;
+      throw new WahaError(
+        `WAHA inacessível em ${this.baseUrl}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    const visitGroup = (group: unknown): string | undefined => {
+      if (typeof group !== "object" || group === null) return undefined;
+      const participants = (group as { participants?: unknown }).participants;
+      if (!Array.isArray(participants)) return undefined;
+      for (const raw of participants) {
+        if (typeof raw !== "object" || raw === null) continue;
+        const p = raw as { id?: unknown; lid?: unknown; phoneNumber?: unknown; pn?: unknown };
+        const id = typeof p.id === "string" ? p.id : "";
+        const lidCandidate = id.endsWith("@lid")
+          ? id
+          : typeof p.lid === "string" && p.lid.endsWith("@lid")
+            ? p.lid
+            : undefined;
+        if (lidCandidate === undefined) continue;
+        const lidUser = lidCandidate.split("@")[0]?.split(":")[0]?.replace(/\D/g, "") ?? "";
+        if (lidUser !== target) continue;
+        const phones = [p.phoneNumber, p.pn].filter((v): v is string => typeof v === "string");
+        const pn = phones
+          .map((pn) => pn.split("@")[0]?.split(":")[0]?.replace(/\D/g, "") ?? "")
+          .find((digits) => digits !== "");
+        if (pn) return pn;
+      }
+      return undefined;
+    };
+    if (Array.isArray(groups)) {
+      for (const g of groups) {
+        const hit = visitGroup(g);
+        if (hit) return hit;
+      }
+    } else if (typeof groups === "object" && groups !== null) {
+      for (const g of Object.values(groups)) {
+        const hit = visitGroup(g);
+        if (hit) return hit;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Nome do contato para um JID individual, varrendo GET /api/{session}/chats
+   * (feat/lid-autochat S5 — fonte barata que funciona sem NOWEB store).
+   * Sem match / sem nome → undefined (nunca falha o fluxo por causa do nome).
+   */
+  async findContactName(jid: string): Promise<string | undefined> {
+    const target = jid.split("@")[0]?.split(":")[0] ?? "";
+    if (target === "") return undefined;
+    let chats: ChatSummary[];
+    try {
+      chats = await this.fetchChats();
+    } catch {
+      return undefined;
+    }
+    for (const c of chats) {
+      const id = typeof c.id === "string" ? c.id : "";
+      if (id.split("@")[0]?.split(":")[0] !== target) continue;
+      const name = typeof c.name === "string" ? c.name.trim() : "";
+      return name !== "" ? name : undefined;
+    }
+    return undefined;
+  }
+
   async resolveGroupJid(): Promise<string> {
     const jid = this.config.groupJid.trim();
     if (isValidGroupJid(jid)) return jid;
@@ -812,6 +894,16 @@ export class WahaAdapter implements ChannelAdapter {
   /** Identidade da sessão (me.id/me.lid) — usado pelo bridge p/ botJids. */
   getSessionMe(): Promise<{ id?: string; lid?: string }> {
     return this.client.getSessionMe();
+  }
+
+  /** LID → PN (E.164 só dígitos) via varredura de /groups; undefined se não achar. */
+  findPhoneByLid(lid: string): Promise<string | undefined> {
+    return this.client.findPhoneByLid(lid);
+  }
+
+  /** Nome do contato no chats list da WAHA; undefined se não achar (S5). */
+  findContactName(jid: string): Promise<string | undefined> {
+    return this.client.findContactName(jid);
   }
 
   onSessionStatus(cb: (status: string) => void): void {

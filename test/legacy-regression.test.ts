@@ -152,13 +152,13 @@ describe("B3.1 regressão legado (comportamento da develop na branch integrada)"
     expect(sent).toHaveLength(0); // sem reply
   });
 
-  it("chat registrado legado (/add-chat → access full) aceita o dono com permissão ask", async () => {
+  it("chat registrado (/add-chat → access 'chat', S6) aceita o dono com permissão deny fixa", async () => {
     const chat = "5511888888888@s.whatsapp.net";
-    store.addChat(chat, "Amigo"); // comando legado: access 'full'
+    store.addChat(chat, "Amigo"); // S6: nasce 'chat' (sem execução)'
     const { feed, oc, sent } = boot();
     feed(msg({ chatJid: chat, id: "r1", text: "prompt no chat registrado" }));
     await vi.waitFor(() => expect(oc.prompts).toHaveLength(1));
-    expect(oc.created[0]?.permissionAction).toBe("ask"); // fluxo 'full' = PERMISSION_MODE
+    expect(oc.created[0]?.permissionAction).toBe("deny"); // access 'chat' = deny fixo
     oc.resolvePrompt("resp");
     await vi.waitFor(() => expect(sent).toHaveLength(1));
     expect(sent[0]).toEqual({ chatJid: chat, text: "*Padmé :*\n\nresp" }); // resposta na origem

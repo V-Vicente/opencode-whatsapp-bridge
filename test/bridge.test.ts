@@ -1067,7 +1067,7 @@ describe("startBridge — mídia (A4/A5)", () => {
   it("chat-only com mídia: addendum chega no prompt pelo MESMO caminho de chat-only", async () => {
     const cfg = makeConfig({ BOT_JID: "558888888888@s.whatsapp.net" });
     const store = makeStore();
-    store.upsertChat("557777777777@s.whatsapp.net", "chat", "Visitante");
+    store.addChat("557777777777@s.whatsapp.net", "Visitante"); // S6: nasce chat-only
     const fa = makeFakeAdapter();
     const oc = makeFakeOpencode();
     const media = makeMediaService();
